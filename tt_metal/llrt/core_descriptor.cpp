@@ -122,13 +122,15 @@ namespace tt::tt_metal {
 using tt_metal::RelativeCoreCoord;
 
 bool MetalEnvImpl::CoreDescriptorCacheKey::operator==(const CoreDescriptorCacheKey& other) const {
-    return product_name == other.product_name && dispatch_core_config == other.dispatch_core_config &&
+    return device_id == other.device_id && product_name == other.product_name &&
+           dispatch_core_config == other.dispatch_core_config &&
            fabric_tensix_config == other.fabric_tensix_config && num_hw_cqs == other.num_hw_cqs &&
            fast_dispatch == other.fast_dispatch;
 }
 
 std::size_t MetalEnvImpl::CoreDescriptorCacheKeyHash::operator()(const CoreDescriptorCacheKey& key) const {
-    return std::hash<std::string>{}(key.product_name) ^ std::hash<DispatchCoreConfig>{}(key.dispatch_core_config) ^
+    return std::hash<ChipId>{}(key.device_id) ^ std::hash<std::string>{}(key.product_name) ^
+           std::hash<DispatchCoreConfig>{}(key.dispatch_core_config) ^
            (static_cast<std::size_t>(key.fabric_tensix_config) << 1) ^
            (static_cast<std::size_t>(key.num_hw_cqs) << 8) ^ (static_cast<std::size_t>(key.fast_dispatch) << 16);
 }
@@ -173,6 +175,7 @@ const tt::core_descriptor_t& MetalEnvImpl::get_core_descriptor_config(
         tt_metal::resolve_dispatch_core_axis(dispatch_core_config, arch, fabric_tensix_config);
 
     const CoreDescriptorCacheKey cache_key{
+        .device_id = device_id,
         .product_name = product_name,
         .dispatch_core_config = dispatch_core_config,
         .fabric_tensix_config = fabric_tensix_config,
@@ -286,11 +289,27 @@ const tt::core_descriptor_t& MetalEnvImpl::get_core_descriptor_config(
         dispatch_cores_string = "tg_dispatch_cores";
     }
 
-    tt::tt_metal::CoreCoord grid_size = get_cluster().get_soc_desc(device_id).get_grid_size(CoreType::TENSIX);
-    // For mock devices, control plane doesn't exist, use empty set
-    std::unordered_set<tt::tt_metal::CoreCoord> logical_active_eth_cores;
-    if (!get_cluster().is_mock_or_emulated()) {
-        logical_active_eth_cores = get_control_plane().get_active_ethernet_cores(device_id);
+    const auto& soc = get_cluster().get_soc_desc(device_id);
+    const CoreCoord grid_size = soc.get_grid_size(CoreType::TENSIX);
+    const bool ethernet_dispatch = get_core_type_from_config(dispatch_core_config) == CoreType::ETH;
+    CoreCoord dispatch_grid_size = grid_size;
+    std::unordered_set<CoreCoord> active_eth_cores;
+    if (ethernet_dispatch) {
+        // Descriptor entries rank preferred ETH locations. UMD owns functional ETH membership.
+        dispatch_grid_size = CoreCoord{0, 0};
+        for (const auto& [core, channel] : soc.logical_eth_core_to_chan_map) {
+            dispatch_grid_size.x = std::max(dispatch_grid_size.x, core.x + 1);
+            dispatch_grid_size.y = std::max(dispatch_grid_size.y, core.y + 1);
+        }
+        if (const auto* cluster_desc = get_cluster().get_cluster_desc()) {
+            for (const auto channel : cluster_desc->get_active_eth_channels(device_id)) {
+                active_eth_cores.insert(soc.get_eth_core_for_channel(channel, CoordSystem::LOGICAL));
+            }
+        }
+        if (!get_cluster().is_mock_or_emulated()) {
+            const auto fabric_cores = get_control_plane().get_active_ethernet_cores(device_id);
+            active_eth_cores.insert(fabric_cores.begin(), fabric_cores.end());
+        }
     }
 
     dispatch_cores.reserve(desc_yaml[dispatch_cores_string].size());
@@ -299,9 +318,9 @@ const tt::core_descriptor_t& MetalEnvImpl::get_core_descriptor_config(
         if (core_node.IsSequence()) {
             // Logical coord
             coord = RelativeCoreCoord({.x = core_node[0].as<int>(), .y = core_node[1].as<int>()});
-            if (get_core_type_from_config(dispatch_core_config) == CoreType::ETH) {
-                auto logical_coord = get_core_coord_from_relative(coord, grid_size);
-                if (logical_active_eth_cores.contains(logical_coord)) {
+            if (ethernet_dispatch) {
+                auto logical_coord = get_core_coord_from_relative(coord, dispatch_grid_size);
+                if (!soc.logical_eth_core_to_chan_map.contains(logical_coord) || active_eth_cores.contains(logical_coord)) {
                     continue;
                 }
             }
@@ -347,7 +366,9 @@ const tt::core_descriptor_t& MetalEnvImpl::get_core_descriptor_config(
             dispatch_cores.cbegin(),
             dispatch_cores.cend(),
             std::back_inserter(logical_dispatch_cores),
-            [&grid_size](RelativeCoreCoord rel_coord) { return get_core_coord_from_relative(rel_coord, grid_size); });
+            [&dispatch_grid_size](RelativeCoreCoord rel_coord) {
+                return get_core_coord_from_relative(rel_coord, dispatch_grid_size);
+            });
     }
 
     // Convert fabric mux cores to logical coordinates

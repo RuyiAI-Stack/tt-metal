@@ -5,7 +5,7 @@
 #include "device_command.hpp"
 
 #include <cstring>
-
+#include <iterator>
 #include <random>
 
 #include <tt_stl/assert.hpp>
@@ -66,6 +66,7 @@ DeviceCommand<hugepage_write>& DeviceCommand<hugepage_write>::operator=(const De
     this->pcie_alignment = other.pcie_alignment;
     this->l1_alignment = other.l1_alignment;
     this->cmd_region_vector = other.cmd_region_vector;
+    this->prefetch_frame_offsets = other.prefetch_frame_offsets;
     this->deepcopy(other);
     return *this;
 }
@@ -78,6 +79,7 @@ DeviceCommand<hugepage_write>& DeviceCommand<hugepage_write>::operator=(DeviceCo
     this->pcie_alignment = other.pcie_alignment;
     this->l1_alignment = other.l1_alignment;
     this->cmd_region_vector = std::move(other.cmd_region_vector);
+    this->prefetch_frame_offsets = std::move(other.prefetch_frame_offsets);
     if constexpr (hugepage_write) {
         this->deepcopy(other);
     } else {
@@ -94,7 +96,8 @@ DeviceCommand<hugepage_write>::DeviceCommand(const DeviceCommand& other) :
     ctx_(other.ctx_),
     pcie_alignment(other.pcie_alignment),
     l1_alignment(other.l1_alignment),
-    cmd_region_vector(other.cmd_region_vector) {
+    cmd_region_vector(other.cmd_region_vector),
+    prefetch_frame_offsets(other.prefetch_frame_offsets) {
     this->deepcopy(other);
 }
 
@@ -105,7 +108,8 @@ DeviceCommand<hugepage_write>::DeviceCommand(DeviceCommand&& other) noexcept :
     ctx_(other.ctx_),
     pcie_alignment(other.pcie_alignment),
     l1_alignment(other.l1_alignment),
-    cmd_region_vector(std::move(other.cmd_region_vector)) {
+    cmd_region_vector(std::move(other.cmd_region_vector)),
+    prefetch_frame_offsets(std::move(other.prefetch_frame_offsets)) {
     if constexpr (hugepage_write) {
         this->deepcopy(other);
     } else {
@@ -116,6 +120,22 @@ DeviceCommand<hugepage_write>::DeviceCommand(DeviceCommand&& other) noexcept :
 template <bool hugepage_write>
 uint32_t DeviceCommand<hugepage_write>::size_bytes() const {
     return this->cmd_sequence_sizeB;
+}
+
+template <bool hugepage_write>
+uint32_t DeviceCommand<hugepage_write>::fetch_size_bytes(uint32_t offset, uint32_t limit) const {
+    TT_FATAL(offset <= cmd_sequence_sizeB, "Prefetch offset exceeds command sequence size");
+    const uint32_t remaining = cmd_sequence_sizeB - offset;
+    if (remaining <= limit) {
+        return remaining;
+    }
+    auto end = std::upper_bound(prefetch_frame_offsets.begin(), prefetch_frame_offsets.end(), offset + limit);
+    TT_FATAL(
+        end != prefetch_frame_offsets.begin() && *std::prev(end) > offset,
+        "Prefetch frame at offset {} exceeds the fetch queue entry limit of {} bytes",
+        offset,
+        limit);
+    return *std::prev(end) - offset;
 }
 
 template <bool hugepage_write>
@@ -149,7 +169,7 @@ void DeviceCommand<hugepage_write>::add_dispatch_wait(
         wait_cmd->wait.count = count;
         wait_cmd->wait.stream = stream;
     };
-    CQPrefetchCmd* relay_wait_dst = this->reserve_space<CQPrefetchCmd*>(sizeof(CQPrefetchCmd));
+    CQPrefetchCmd* relay_wait_dst = this->reserve_prefetch_header<CQPrefetchCmd>(sizeof(CQPrefetchCmd));
     CQDispatchCmd* wait_cmd_dst = this->reserve_space<CQDispatchCmd*>(sizeof(CQDispatchCmd));
 
     if constexpr (hugepage_write) {
@@ -173,7 +193,7 @@ void DeviceCommand<hugepage_write>::add_dispatch_wait_with_prefetch_stall(
         *stall_cmd = {};
         stall_cmd->base.cmd_id = CQ_PREFETCH_CMD_STALL;
     };
-    CQPrefetchCmd* stall_cmd_dst = this->reserve_space<CQPrefetchCmd*>(increment_sizeB);
+    CQPrefetchCmd* stall_cmd_dst = this->reserve_prefetch_header<CQPrefetchCmd>(increment_sizeB);
 
     if constexpr (hugepage_write) {
         alignas(MEMCPY_ALIGNMENT) CQPrefetchCmd stall_cmd{};
@@ -194,7 +214,7 @@ void DeviceCommand<hugepage_write>::add_prefetch_relay_linear(
         relay_linear_cmd->relay_linear.length = lengthB;
         relay_linear_cmd->relay_linear.addr = addr;
     };
-    CQPrefetchCmdLarge* relay_linear_cmd_dst = this->reserve_space<CQPrefetchCmdLarge*>(increment_sizeB);
+    CQPrefetchCmdLarge* relay_linear_cmd_dst = this->reserve_prefetch_header<CQPrefetchCmdLarge>(increment_sizeB);
 
     if constexpr (hugepage_write) {
         alignas(MEMCPY_ALIGNMENT) CQPrefetchCmdLarge relay_linear_cmd{};
@@ -215,7 +235,7 @@ void DeviceCommand<hugepage_write>::add_prefetch_relay_linear_h(
         relay_linear_h_cmd->relay_linear_h.length = lengthB;
         relay_linear_h_cmd->relay_linear_h.addr = addr;
     };
-    CQPrefetchCmdLarge* relay_linear_h_cmd_dst = this->reserve_space<CQPrefetchCmdLarge*>(increment_sizeB);
+    CQPrefetchCmdLarge* relay_linear_h_cmd_dst = this->reserve_prefetch_header<CQPrefetchCmdLarge>(increment_sizeB);
 
     if constexpr (hugepage_write) {
         alignas(MEMCPY_ALIGNMENT) CQPrefetchCmdLarge relay_linear_h_cmd{};
@@ -246,7 +266,7 @@ void DeviceCommand<hugepage_write>::add_prefetch_relay_paged(
         relay_paged_cmd->relay_paged.page_size = page_size;
         relay_paged_cmd->relay_paged.pages = pages;
     };
-    CQPrefetchCmd* relay_paged_cmd_dst = this->reserve_space<CQPrefetchCmd*>(increment_sizeB);
+    CQPrefetchCmd* relay_paged_cmd_dst = this->reserve_prefetch_header<CQPrefetchCmd>(increment_sizeB);
 
     if constexpr (hugepage_write) {
         alignas(MEMCPY_ALIGNMENT) CQPrefetchCmd relay_paged_cmd{};
@@ -273,7 +293,7 @@ void DeviceCommand<hugepage_write>::add_prefetch_relay_paged_packed(
         relay_paged_cmd->relay_paged_packed.stride = increment_sizeB;
         relay_paged_cmd->relay_paged_packed.count = num_sub_cmds;
     };
-    CQPrefetchCmd* relay_paged_cmd_dst = this->reserve_space<CQPrefetchCmd*>(increment_sizeB);
+    CQPrefetchCmd* relay_paged_cmd_dst = this->reserve_prefetch_header<CQPrefetchCmd>(increment_sizeB);
 
     if constexpr (hugepage_write) {
         alignas(MEMCPY_ALIGNMENT) CQPrefetchCmd relay_paged_cmd{};
@@ -306,7 +326,7 @@ void DeviceCommand<hugepage_write>::add_prefetch_relay_linear_packed(
         relay_linear_packed_cmd->relay_linear_packed.count = num_sub_cmds;
         relay_linear_packed_cmd->relay_linear_packed.pad = 0;
     };
-    CQPrefetchCmd* relay_linear_packed_cmd_dst = this->reserve_space<CQPrefetchCmd*>(increment_sizeB);
+    CQPrefetchCmd* relay_linear_packed_cmd_dst = this->reserve_prefetch_header<CQPrefetchCmd>(increment_sizeB);
 
     if constexpr (hugepage_write) {
         alignas(MEMCPY_ALIGNMENT) CQPrefetchCmd relay_linear_packed_cmd{};
@@ -341,7 +361,7 @@ void DeviceCommand<hugepage_write>::add_prefetch_relay_linear_packed_h(
         relay_linear_packed_h_cmd->relay_linear_packed.count = num_sub_cmds;
         relay_linear_packed_h_cmd->relay_linear_packed.pad = 0;
     };
-    CQPrefetchCmd* relay_linear_packed_h_cmd_dst = this->reserve_space<CQPrefetchCmd*>(increment_sizeB);
+    CQPrefetchCmd* relay_linear_packed_h_cmd_dst = this->reserve_prefetch_header<CQPrefetchCmd>(increment_sizeB);
 
     if constexpr (hugepage_write) {
         alignas(MEMCPY_ALIGNMENT) CQPrefetchCmd relay_linear_packed_h_cmd{};
@@ -365,7 +385,7 @@ void DeviceCommand<hugepage_write>::add_prefetch_paged_to_ringbuffer(
         paged_to_ringbuffer_cmd->base.cmd_id = CQ_PREFETCH_CMD_PAGED_TO_RINGBUFFER;
         paged_to_ringbuffer_cmd->paged_to_ringbuffer = paged_to_ringbuffer_info;
     };
-    CQPrefetchCmd* paged_to_ringbuffer_cmd_dst = this->reserve_space<CQPrefetchCmd*>(increment_sizeB);
+    CQPrefetchCmd* paged_to_ringbuffer_cmd_dst = this->reserve_prefetch_header<CQPrefetchCmd>(increment_sizeB);
 
     if constexpr (hugepage_write) {
         alignas(MEMCPY_ALIGNMENT) CQPrefetchCmd paged_to_ringbuffer_cmd{};
@@ -384,7 +404,7 @@ void DeviceCommand<hugepage_write>::add_prefetch_set_ringbuffer_offset(uint32_t 
         set_ringbuffer_offset_cmd->set_ringbuffer_offset.offset = offset;
         set_ringbuffer_offset_cmd->set_ringbuffer_offset.update_wp = update_wp;
     };
-    CQPrefetchCmd* set_ringbuffer_offset_cmd_dst = this->reserve_space<CQPrefetchCmd*>(increment_sizeB);
+    CQPrefetchCmd* set_ringbuffer_offset_cmd_dst = this->reserve_prefetch_header<CQPrefetchCmd>(increment_sizeB);
 
     if constexpr (hugepage_write) {
         alignas(MEMCPY_ALIGNMENT) CQPrefetchCmd set_ringbuffer_offset_cmd{};
@@ -408,7 +428,7 @@ void DeviceCommand<hugepage_write>::add_prefetch_relay_ringbuffer(
         relay_ringbuffer_cmd->relay_ringbuffer.stride = increment_sizeB;
     };
 
-    CQPrefetchCmd* relay_ringbuffer_cmd_dst = this->reserve_space<CQPrefetchCmd*>(increment_sizeB);
+    CQPrefetchCmd* relay_ringbuffer_cmd_dst = this->reserve_prefetch_header<CQPrefetchCmd>(increment_sizeB);
 
     if constexpr (hugepage_write) {
         alignas(MEMCPY_ALIGNMENT) CQPrefetchCmd relay_ringbuffer_cmd{};
@@ -723,7 +743,7 @@ void DeviceCommand<hugepage_write>::add_prefetch_exec_buf(uint32_t base_addr, ui
         exec_buf_cmd->exec_buf.log_page_size = log_page_size;
         exec_buf_cmd->exec_buf.pages = pages;
     };
-    CQPrefetchCmd* exec_buf_cmd_dst = this->reserve_space<CQPrefetchCmd*>(increment_sizeB);
+    CQPrefetchCmd* exec_buf_cmd_dst = this->reserve_prefetch_header<CQPrefetchCmd>(increment_sizeB);
 
     if constexpr (hugepage_write) {
         alignas(MEMCPY_ALIGNMENT) CQPrefetchCmd exec_buf_cmd{};
@@ -838,7 +858,7 @@ void DeviceCommand<hugepage_write>::add_prefetch_terminate() {
         *terminate_cmd = {};
         terminate_cmd->base.cmd_id = CQ_PREFETCH_CMD_TERMINATE;
     };
-    CQPrefetchCmd* terminate_cmd_dst = this->reserve_space<CQPrefetchCmd*>(increment_sizeB);
+    CQPrefetchCmd* terminate_cmd_dst = this->reserve_prefetch_header<CQPrefetchCmd>(increment_sizeB);
 
     if constexpr (hugepage_write) {
         alignas(MEMCPY_ALIGNMENT) CQPrefetchCmd terminate_cmd{};
@@ -862,7 +882,7 @@ void DeviceCommand<hugepage_write>::add_prefetch_exec_buf_end() {
         exec_buf_end_cmd->base.cmd_id = CQ_DISPATCH_CMD_EXEC_BUF_END;
     };
 
-    CQPrefetchCmd* prefetch_exec_buf_end_cmd_dst = this->reserve_space<CQPrefetchCmd*>(sizeof(CQPrefetchCmd));
+    CQPrefetchCmd* prefetch_exec_buf_end_cmd_dst = this->reserve_prefetch_header<CQPrefetchCmd>(sizeof(CQPrefetchCmd));
     CQDispatchCmd* dispatch_exec_buf_end_cmd_dst = this->reserve_space<CQDispatchCmd*>(sizeof(CQDispatchCmd));
 
     if constexpr (hugepage_write) {
@@ -1185,7 +1205,7 @@ void DeviceCommand<hugepage_write>::add_prefetch_relay_inline(
         relay_write->relay_inline.length = lengthB;
         relay_write->relay_inline.stride = tt::align(sizeof(CQPrefetchCmd) + lengthB, this->pcie_alignment);
     };
-    CQPrefetchCmd* relay_write_dst = this->reserve_space<CQPrefetchCmd*>(sizeof(CQPrefetchCmd));
+    CQPrefetchCmd* relay_write_dst = this->reserve_prefetch_header<CQPrefetchCmd>(sizeof(CQPrefetchCmd));
 
     if constexpr (hugepage_write) {
         alignas(MEMCPY_ALIGNMENT) CQPrefetchCmd relay_write{};

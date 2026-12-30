@@ -130,6 +130,7 @@ public:
     virtual void record_begin(const MeshTraceId& trace_id, const std::shared_ptr<MeshTraceDescriptor>& ctx) = 0;
     virtual void record_end() = 0;
     virtual void enqueue_trace(const MeshTraceId& trace_id, bool blocking) = 0;
+    virtual void record_abort() {}
 };
 
 }  // namespace tt::tt_metal::distributed

@@ -44,34 +44,6 @@ namespace detail {
 class ProgramImpl;
 }  // namespace detail
 
-enum Eth : uint8_t {
-    SENDER = 0,
-    RECEIVER = 1,
-    IDLE = 2,
-};
-
-struct EthernetConfig {
-    Eth eth_mode = Eth::SENDER;
-    NOC noc = NOC::NOC_0;
-    DataMovementProcessor processor = DataMovementProcessor::RISCV_0;
-    std::vector<uint32_t> compile_args;
-    // Will cause CompileProgram to emit a file hlk_defines_generated.h
-    // Each unique combination of defines will produce a unique compiled instantiation
-    // This file is then automatically included in the generated compiled kernel files
-    std::map<std::string, std::string> defines;
-    // Both compile_args and named_compile_args contain compile time arguments
-    // The former is accessed by index, the latter by name
-    // Can be used in new/existing kernels by explicitly defining them in the config
-    // Ex. std::vector<uint32_t> compile_args = {5, 7};
-    //     std::unordered_map<std::string, uint32_t> named_compile_args = {{"arg1", 5}, {"arg2", 7}};
-    //     CreateKernel(program, "kernel.cpp", core, EthernetConfig{.compile_args = compile_args, .named_compile_args =
-    //     named_compile_args})
-    std::unordered_map<std::string, uint32_t> named_compile_args;
-    // Set the compiler and linker optimization level
-    KernelBuildOptLevel opt_level = KernelBuildOptLevel::Os;
-    NOC_MODE noc_mode = NOC_MODE::DM_DEDICATED_NOC;
-};
-
 KernelHandle CreateKernel(
     Program& program,
     const std::string& file_name,
@@ -573,6 +545,8 @@ public:
     virtual void set_build_options(JitBuildOptions& /*build_options*/) const {}
     virtual void generate_binaries(IDevice* device, JitBuildOptions& build_options) const = 0;
     virtual void read_binaries(IDevice* device, const std::string& binary_root) = 0;
+    virtual bool is_prebuilt_elf() const { return false; }
+    virtual uint64_t prepare_prebuilt(IDevice* /*device*/) { return 0; }
 
     void register_kernel_elf_paths_with_watcher(IDevice& device, const std::string& binary_root) const;
 
@@ -583,7 +557,7 @@ public:
     // ll_api::BufRwInfo), unioned across its binaries. The metadata is harvested by the loader when the
     // binary is loaded (llrt::get_binary_metadata), so this does no ELF parsing itself; the kernel must
     // already be compiled -- call after a warm-up enqueue. binary_root is derived internally from `device`.
-    ll_api::BufRwInfo query_buf_rw(const IDevice& device) const;
+    virtual ll_api::BufRwInfo query_buf_rw(const IDevice& device) const;
 
     // Resolve query_buf_rw's raw slots to bound objects (TensorParameter name + bound buffer address).
     // Non-const: reads the kernel's CRTA (where the runtime wrote the bound addresses), so the addresses are those
@@ -617,6 +591,18 @@ protected:
         const std::vector<TensorBindingHandle>& tensor_binding_handles = {},
         const KernelCrtaLayout& crta_layout = {},
         const KernelRtaLayout& rta_layout = {});
+
+    Kernel(
+        const llrt::RunTimeOptions& rtoptions,
+        HalProgrammableCoreType programmable_core_type,
+        HalProcessorClassType processor_class,
+        const KernelSource& kernel_src,
+        const CoreRangeSet& core_range_set,
+        const std::vector<uint32_t>& compile_args,
+        const std::map<std::string, std::string>& defines,
+        const std::unordered_map<std::string, uint32_t>& named_compile_args);
+
+    void init_logical_cores();
 
     ContextId context_id_{DEFAULT_CONTEXT_ID};
     HalProgrammableCoreType programmable_core_type_;
@@ -736,6 +722,20 @@ public:
         TT_FATAL(
             MetalContext::instance(context_id_).get_cluster().arch() != ARCH::QUASAR,
             "DataMovementKernel is not supported on Quasar. Use QuasarDataMovementKernel instead.");
+        this->set_compiler_include_paths(config_.compiler_include_paths);
+    }
+
+    DataMovementKernel(
+        const Hal& hal,
+        const llrt::RunTimeOptions& rtoptions,
+        const KernelSource& kernel_src,
+        const CoreRangeSet& cr_set,
+        const DataMovementConfig& config) :
+        Kernel(
+            rtoptions, HalProgrammableCoreType::TENSIX, HalProcessorClassType::DM, kernel_src, cr_set,
+            config.compile_args, config.defines, config.named_compile_args),
+        config_(config) {
+        TT_FATAL(hal.get_arch() != ARCH::QUASAR, "DataMovementKernel is not supported on Quasar.");
         this->set_compiler_include_paths(config_.compiler_include_paths);
     }
 
@@ -943,6 +943,20 @@ public:
         TT_FATAL(
             MetalContext::instance(context_id_).get_cluster().arch() != ARCH::QUASAR,
             "ComputeKernel is not supported on Quasar. Use QuasarComputeKernel instead.");
+        this->set_compiler_include_paths(config_.compiler_include_paths);
+    }
+
+    ComputeKernel(
+        const Hal& hal,
+        const llrt::RunTimeOptions& rtoptions,
+        const KernelSource& kernel_src,
+        const CoreRangeSet& cr_set,
+        const ComputeConfig& config) :
+        Kernel(
+            rtoptions, HalProgrammableCoreType::TENSIX, HalProcessorClassType::COMPUTE, kernel_src, cr_set,
+            config.compile_args, config.defines, config.named_compile_args),
+        config_(config) {
+        TT_FATAL(hal.get_arch() != ARCH::QUASAR, "ComputeKernel is not supported on Quasar.");
         this->set_compiler_include_paths(config_.compiler_include_paths);
     }
 

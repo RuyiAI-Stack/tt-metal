@@ -5,6 +5,7 @@
 #pragma once
 
 #include <cstdint>
+#include <filesystem>
 #include <memory>
 #include <optional>
 #include <string>
@@ -23,6 +24,9 @@ namespace tt::tt_metal {
 // number of mock clusters.
 struct MetalEnvDescriptor {
     std::optional<std::string> mock_cluster_desc_path = std::nullopt;
+    std::optional<std::filesystem::path> prebuilt_firmware_dir = std::nullopt;
+
+    std::optional<uint32_t> offline_host_cq_size;
 
     bool is_mock_device() const { return mock_cluster_desc_path.has_value() && !mock_cluster_desc_path->empty(); }
 };

@@ -150,6 +150,7 @@ target_include_directories(
     PUBLIC
         "$<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/api>"
         "$<BUILD_INTERFACE:${CMAKE_CURRENT_BINARY_DIR}/api>"
+        "$<BUILD_INTERFACE:${PROJECT_BINARY_DIR}/generated>"
 )
 target_compile_options(tt_metal PUBLIC -Wno-int-to-pointer-cast)
 
@@ -163,13 +164,14 @@ if(TT_METAL_USE_EMULE)
     target_link_libraries(tt_metal PRIVATE tt-emule::runtime)
 endif()
 
-add_dependencies(tt_metal hw_toolchain)
+add_dependencies(tt_metal tt_metal_version_header)
+set_property(SOURCE impl/build_identity.cpp APPEND PROPERTY COMPILE_DEFINITIONS "TT_METAL_BUILD_TYPE=\"$<CONFIG>\"")
 
 set_target_properties(
     tt_metal
     PROPERTIES
-        INSTALL_RPATH
-            "/opt/openmpi-v5.0.7-ulfm/lib;$ORIGIN"
+        INSTALL_RPATH "$ORIGIN"
+        INSTALL_RPATH_USE_LINK_PATH FALSE
         ADDITIONAL_CLEAN_FILES
             "${PROJECT_BINARY_DIR}/lib;${PROJECT_BINARY_DIR}/obj"
 )
@@ -181,6 +183,7 @@ endif()
 # Allow internal files to access the public API "by default" and without the
 # scoping that external consumers must use.  Scoping may still be used if desired.
 include_directories(
+    ${PROJECT_BINARY_DIR}/generated
     api
     ${CMAKE_CURRENT_BINARY_DIR}/api
 )
@@ -195,6 +198,9 @@ add_subdirectory(tools)
 add_subdirectory(impl)
 add_subdirectory(detail)
 add_subdirectory(distributed)
+if(ENABLE_DISTRIBUTED AND TARGET OpenMPI::MPI)
+    set_property(TARGET tt_metal PROPERTY INSTALL_RPATH_USE_LINK_PATH TRUE)
+endif()
 add_subdirectory(fabric)
 add_subdirectory(impl/experimental/udm)
 add_subdirectory(impl/experimental/noc_estimator)
@@ -246,3 +252,9 @@ if(TT_INSTALL)
             DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/metalium-thirdparty
     )
 endif()
+
+foreach(_dep lightmetal_runner mem_bench precompile_fw tt-metalium-validation-smoke tt-metalium-validation-basic)
+    if(TARGET ${_dep})
+        add_dependencies(${_dep} hw_toolchain)
+    endif()
+endforeach()

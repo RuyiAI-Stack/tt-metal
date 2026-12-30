@@ -4,7 +4,9 @@
 
 #include "impl/emulation/emule_hooks.hpp"
 #include <tt-metalium/mesh/allocator.hpp>
+#include <nlohmann/json.hpp>
 #include "impl/buffers/buffer_impl.hpp"
+#include "impl/dispatch/cq_backing.hpp"
 #include <tt-metalium/workload/legacy/circular_buffer.hpp>
 #include <tt-metalium/workload/legacy/circular_buffer_config.hpp>
 #include <tt-metalium/mesh/legacy/device.hpp>
@@ -450,6 +452,44 @@ KernelCompileDescriptor build_kernel_descriptor(
     return desc;
 }
 
+std::optional<uint32_t> resolve_diagnostic_host_cq_bytes(IDevice* device) {
+    try {
+        if (auto* single_device = dynamic_cast<Device*>(device)) {
+            return cq_backing(*single_device).cq_size();
+        }
+        if (auto* mesh_device = dynamic_cast<distributed::MeshDevice*>(device)) {
+            const auto local_devices = mesh_device->impl().get_devices();
+            if (!local_devices.empty() && local_devices.front() != nullptr) {
+                return cq_backing(*local_devices.front()).cq_size();
+            }
+        }
+    } catch (...) {
+        return std::nullopt;
+    }
+    return std::nullopt;
+}
+
+std::string format_precompiled_variant_diagnostic(
+    IDevice* device,
+    const std::shared_ptr<Kernel>& kernel,
+    const JitBuildOptions& build_options,
+    const DeviceBuildEnv& build_env,
+    size_t kernel_hash) {
+    nlohmann::json variant{
+        {"name", kernel->name()},
+        {"compile_hash", kernel_hash},
+        {"sdk_build_identity", std::to_string(build_env.build_key())},
+        {"kernel_hash", kernel->compute_hash()},
+        {"hlk_hash", stable_hash_hlk_desc(build_options.hlk_desc)},
+        {"compile_args", kernel->compile_time_args()},
+        {"compile_defines", kernel->defines()},
+    };
+    if (const auto cq_bytes = resolve_diagnostic_host_cq_bytes(device); cq_bytes.has_value()) {
+        variant["host_cq_bytes"] = *cq_bytes;
+    }
+    return variant.dump();
+}
+
 // With no_wait, returns nullopt instead of waiting while another thread builds kernel_hash.
 std::optional<std::string> ensure_kernel_binaries(
     const std::shared_ptr<Kernel>& kernel,
@@ -471,7 +511,11 @@ std::optional<std::string> ensure_kernel_binaries(
 
         if (precompiled_config->fallback_policy == experimental::PrecompiledKernelConfig::FallbackPolicy::Error) {
             throw experimental::PrecompiledKernelNotFoundError(
-                kernel->name(), kernel_hash, precompiled_config->precompiled_dir, precompiled_config->fallback_policy);
+                kernel->name(),
+                kernel_hash,
+                precompiled_config->precompiled_dir,
+                precompiled_config->fallback_policy,
+                format_precompiled_variant_diagnostic(device, kernel, build_options, build_env, kernel_hash));
         }
     }
 
@@ -3331,6 +3375,12 @@ void for_each_dispatched_object(const detail::ProgramImpl& program, Visit&& visi
     for (const auto& dataflow_buffer : program.dataflow_buffers()) {
         visit(dataflow_buffer->core_ranges, [&] { return fmt::format("dataflow buffer {}", dataflow_buffer->id); });
     }
+    for (const auto& region : program.pre_go_zero_spec().l1_regions) {
+        visit(region.cores, [&] { return fmt::format("pre-go L1 fill @{:#x}", region.l1_address); });
+    }
+    for (const auto& counter : program.pre_go_zero_spec().stream_counters) {
+        visit(counter.cores, [&] { return fmt::format("pre-go stream counter @{:#x}", counter.reg_address); });
+    }
 }
 
 }  // namespace
@@ -3522,6 +3572,58 @@ void ProgramImpl::generate_trace_dispatch_commands(distributed::MeshDevice* mesh
     }
 }
 
+void detail::ProgramImpl::prepare_native(IDevice* device) {
+    TT_FATAL(device != nullptr, "Native Program preparation requires a device");
+    TTZoneScopedD(PROGRAM);
+
+    const ContextId device_context_id = extract_context_id(device);
+    TT_FATAL(
+        context_id_ == DEFAULT_CONTEXT_ID || context_id_ == device_context_id,
+        "Native Program {} was created for context_id {} but is being prepared on a device from context_id {}.",
+        this->id,
+        context_id_.get(),
+        device_context_id.get());
+    TT_FATAL(device->is_initialized(), "Native Program preparation requires an initialized device");
+    this->validate_dataflow_buffer_noc_api_version(device_context_id);
+    const auto& build_env = MetalContext::instance(device_context_id).build_env_manager().get_device_build_env(device->build_id());
+
+    bool has_prebuilt_kernels = false;
+    for (const auto& kernels : kernels_) {
+        for (const auto& [id, kernel] : kernels) {
+            TT_FATAL(kernel->is_prebuilt_elf(), "Native Program preparation rejects non-prebuilt kernel {}", id);
+            validate_kernel_placement(false, kernel, device->build_id());
+            JitBuildOptions build_options(build_env.build_env);
+            kernel->set_build_options(build_options);
+            this->set_cb_data_fmt_and_tile(kernel->logical_coreranges(), build_options);
+            this->set_dfb_data_fmt_and_tile(kernel->logical_coreranges(), build_options);
+            check_fp8_dest_acc(*kernel, build_options);
+            has_prebuilt_kernels = true;
+        }
+    }
+    TT_FATAL(has_prebuilt_kernels, "Native Program preparation requires at least one prebuilt ELF kernel");
+
+    if (compiled_.empty()) {
+        this->sub_device_ids_.clear();
+    }
+
+    std::optional<uint64_t> prepared_key;
+    for (auto& kernels : kernels_) {
+        for (auto& [id, kernel] : kernels) {
+            const uint64_t key = kernel->prepare_prebuilt(device);
+            if (!prepared_key.has_value()) {
+                prepared_key = key;
+            } else {
+                TT_FATAL(*prepared_key == key, "Native Program kernels produced inconsistent device build keys");
+            }
+        }
+    }
+
+    if (detail::MemoryReporter::enabled()) {
+        detail::MemoryReporter::inst().flush_program_memory_usage(get_id(), device);
+    }
+    compiled_.insert(*prepared_key);
+}
+
 void detail::ProgramImpl::compile(IDevice* device, bool force_slow_dispatch) {
     // Always-on zone: tools/tracy reports "CompileProgram" as a default child call of ops.
     TTZoneScopedDN(PROGRAM, "CompileProgram");
@@ -3631,35 +3733,94 @@ void detail::ProgramImpl::compile(IDevice* device, bool force_slow_dispatch) {
     // Validate every kernel before starting any build: a throw after a local task launches would unwind
     // locals it still references, and a throw after a remote submit would leave its dedup entry pending.
     validate_kernel_placements();
+    bool has_jit_kernels = false;
+    for (const auto& kernels : kernels_) {
+        for (const auto& [id, kernel] : kernels) {
+            if (kernel->is_prebuilt_elf()) {
+                JitBuildOptions build_options(build_env.build_env);
+                kernel->set_build_options(build_options);
+                this->set_cb_data_fmt_and_tile(kernel->logical_coreranges(), build_options);
+                this->set_dfb_data_fmt_and_tile(kernel->logical_coreranges(), build_options);
+                check_fp8_dest_acc(*kernel, build_options);
+                kernel->prepare_prebuilt(device);
+            } else {
+                has_jit_kernels = true;
+            }
+        }
+    }
+    if (!has_jit_kernels) {
+        if (detail::MemoryReporter::enabled()) {
+            detail::MemoryReporter::inst().flush_program_memory_usage(get_id(), device);
+        }
+        compiled_.insert(build_env.build_key());
+        Inspector::program_compile_finished(this, device, build_env.build_key());
+        return;
+    }
 
     if (remote_enabled) {
         // Remote path: prep and submit are sequential.  Parallelism is on compilation which happens on the remote
         // server.
-        // TODO: precompiled kernel is not supported in remote mode
-        auto endpoints = jit_server::JitCompileRpcClient::endpoints_from_env();
-        TT_FATAL(
-            !endpoints.empty(),
-            "TT_METAL_JIT_SERVER_ENABLE is set but no compile-server endpoints are configured. "
-            "Set TT_METAL_JIT_SERVER_ENDPOINTS or TT_METAL_JIT_SERVER_ENDPOINT.");
-        RemoteCompileCoordinator coordinator(
-            std::move(endpoints), extract_context_id(device), device->build_id(), build_env.build_key());
-
-        static const bool preprocess_and_ship = std::getenv("TT_METAL_JIT_PREPROCESS") != nullptr;
-        std::vector<std::pair<std::shared_ptr<Kernel>, JitBuildOptions>> submitted_kernels;
-        // Kernels preprocess-and-shipped this run, whose reuse cache is written once the compile
-        // succeeds (from the .d files left by the -E step).
-        std::vector<std::shared_ptr<Kernel>> preprocessed_kernels;
-
-        size_t total_kernels = 0;
-        for (const auto& kernels : kernels_) {
-            total_kernels += kernels.size();
-        }
-        submitted_kernels.reserve(total_kernels);
-        preprocessed_kernels.reserve(total_kernels);
+        std::vector<std::tuple<std::shared_ptr<Kernel>, JitBuildOptions, std::string>> precompiled_kernels;
+        std::vector<std::tuple<std::shared_ptr<Kernel>, JitBuildOptions, size_t>> remote_candidates;
+        const bool no_jit_mode =
+            device_context.get_env().get_descriptor().prebuilt_firmware_dir.has_value() ||
+            build_env.build_env.get_gpp().empty();
 
         for (auto& kernels : kernels_) {
             for (auto& [id, kernel] : kernels) {
+                if (kernel->is_prebuilt_elf()) {
+                    continue;
+                }
                 auto [build_options, kernel_hash] = prep_kernel(kernel);
+                if (const auto& precompiled_config = kernel->precompiled_config(); precompiled_config.has_value()) {
+                    if (kernel->binaries_exist_on_disk(device, precompiled_config->precompiled_dir)) {
+                        log_debug(
+                            tt::LogBuildKernels,
+                            "Using precompiled kernel binaries. kernel_name={}, compile_hash={}, precompiled_dir={}",
+                            kernel->name(),
+                            kernel_hash,
+                            precompiled_config->precompiled_dir);
+                        precompiled_kernels.emplace_back(
+                            kernel, std::move(build_options), precompiled_config->precompiled_dir);
+                        continue;
+                    }
+                    if (precompiled_config->fallback_policy ==
+                        experimental::PrecompiledKernelConfig::FallbackPolicy::Error) {
+                        throw experimental::PrecompiledKernelNotFoundError(
+                            kernel->name(),
+                            kernel_hash,
+                            precompiled_config->precompiled_dir,
+                            precompiled_config->fallback_policy,
+                            format_precompiled_variant_diagnostic(device, kernel, build_options, build_env, kernel_hash));
+                    }
+                }
+                if (no_jit_mode) {
+                    TT_THROW(
+                        "JIT compilation is disabled when prebuilt_firmware_dir is configured (kernel: {})",
+                        kernel->name());
+                }
+                remote_candidates.emplace_back(kernel, std::move(build_options), kernel_hash);
+            }
+        }
+
+        if (!remote_candidates.empty()) {
+            auto endpoints = jit_server::JitCompileRpcClient::endpoints_from_env();
+            TT_FATAL(
+                !endpoints.empty(),
+                "TT_METAL_JIT_SERVER_ENABLE is set but no compile-server endpoints are configured. "
+                "Set TT_METAL_JIT_SERVER_ENDPOINTS or TT_METAL_JIT_SERVER_ENDPOINT.");
+            RemoteCompileCoordinator coordinator(
+                std::move(endpoints), extract_context_id(device), device->build_id(), build_env.build_key());
+
+            static const bool preprocess_and_ship = std::getenv("TT_METAL_JIT_PREPROCESS") != nullptr;
+            std::vector<std::pair<std::shared_ptr<Kernel>, JitBuildOptions>> submitted_kernels;
+            // Kernels preprocess-and-shipped this run, whose reuse cache is written once the compile
+            // succeeds (from the .d files left by the -E step).
+            std::vector<std::shared_ptr<Kernel>> preprocessed_kernels;
+            submitted_kernels.reserve(remote_candidates.size());
+            preprocessed_kernels.reserve(remote_candidates.size());
+
+            for (auto& [kernel, build_options, kernel_hash] : remote_candidates) {
                 const auto result = coordinator.submit(kernel_hash, [&]() -> std::optional<KernelCompileDescriptor> {
                     // Generate first, as the local path does before build(): the reuse check
                     // validates the generated sources too, and a cache that was warmed elsewhere
@@ -3692,20 +3853,24 @@ void detail::ProgramImpl::compile(IDevice* device, bool force_slow_dispatch) {
                 // Always recorded: cached kernels still need read_binaries() to load the on-disk ELF.
                 submitted_kernels.emplace_back(kernel, std::move(build_options));
             }
+
+            // Throws on any compile failure; only past this point are all ELFs guaranteed on disk.
+            coordinator.finish();
+
+            // Now that the compile succeeded, write the reuse cache. A failure above would have thrown,
+            // so no sidecar is ever written for a missing or stale ELF.
+            for (const auto& kernel : preprocessed_kernels) {
+                finalize_preprocess_reuse_cache(device, kernel);
+            }
+
+            const std::string binary_root = build_env.build_env.get_out_kernel_root_path();
+            for (const auto& [kernel, build_options] : submitted_kernels) {
+                load_kernel_binaries(kernel, build_options, binary_root);
+            }
         }
 
-        // Throws on any compile failure; only past this point are all ELFs guaranteed on disk.
-        coordinator.finish();
-
-        // Now that the compile succeeded, write the reuse cache. A failure above would have thrown,
-        // so no sidecar is ever written for a missing or stale ELF.
-        for (const auto& kernel : preprocessed_kernels) {
-            finalize_preprocess_reuse_cache(device, kernel);
-        }
-
-        const std::string binary_root = build_env.build_env.get_out_kernel_root_path();
-        for (const auto& [kernel, build_options] : submitted_kernels) {
-            load_kernel_binaries(kernel, build_options, binary_root);
+        for (const auto& [kernel, build_options, precompiled_dir] : precompiled_kernels) {
+            load_kernel_binaries(kernel, build_options, precompiled_dir);
         }
     } else {
         // Local path: parallel build via thread pool.
@@ -3713,6 +3878,9 @@ void detail::ProgramImpl::compile(IDevice* device, bool force_slow_dispatch) {
         std::vector<std::tuple<std::shared_ptr<Kernel>, JitBuildOptions, size_t>> deferred;
         for (auto& kernels : kernels_) {
             for (auto& [id, kernel] : kernels) {
+                if (kernel->is_prebuilt_elf()) {
+                    continue;
+                }
                 launch_build_step(
                     [&, kernel] {
                         auto [build_options, kernel_hash] = prep_kernel(kernel);
@@ -4339,6 +4507,38 @@ void detail::ProgramCompileGroup::clear() {
 bool detail::ProgramCompileGroup::contains(tt::tt_metal::IDevice* device) {
     std::lock_guard lock(mutex_);
     return program_device_map_.contains(device);
+}
+
+void Program::set_pre_go_zero_spec(PreGoZeroSpec spec) { internal_->set_pre_go_zero_spec(std::move(spec)); }
+
+const PreGoZeroSpec& Program::pre_go_zero_spec() const { return internal_->pre_go_zero_spec(); }
+
+void detail::ProgramImpl::set_pre_go_zero_spec(PreGoZeroSpec spec) {
+    for (const auto& region : spec.l1_regions) {
+        TT_FATAL(!region.cores.empty(), "PreGoL1ZeroRegion cores must not be empty");
+        TT_FATAL(region.size_bytes > 0, "PreGoL1ZeroRegion size_bytes must be > 0");
+        TT_FATAL(region.l1_address % sizeof(uint32_t) == 0, "PreGoL1ZeroRegion l1_address must be 4-byte aligned");
+        TT_FATAL(region.size_bytes % sizeof(uint32_t) == 0, "PreGoL1ZeroRegion size_bytes must be a multiple of 4");
+        TT_FATAL(
+            static_cast<uint64_t>(region.l1_address) + region.size_bytes <= std::numeric_limits<uint32_t>::max(),
+            "PreGoL1ZeroRegion overflows 32-bit worker address space");
+    }
+    for (const auto& counter : spec.stream_counters) {
+        TT_FATAL(!counter.cores.empty(), "PreGoStreamCounterZero cores must not be empty");
+        TT_FATAL(counter.reg_address % sizeof(uint32_t) == 0, "PreGoStreamCounterZero reg_address must be 4-byte aligned");
+    }
+    if (!cached_program_command_sequences_.empty() || !trace_cached_program_command_sequences_.empty()) {
+        for (auto& kernels_by_id : kernels_) {
+            for (auto& [_, kernel] : kernels_by_id) {
+                if (kernel) {
+                    kernel->reclaim_runtime_args_from_command_sequence();
+                }
+            }
+        }
+        cached_program_command_sequences_.clear();
+        trace_cached_program_command_sequences_.clear();
+    }
+    pre_go_zero_spec_ = std::move(spec);
 }
 
 [[nodiscard]] distributed::MeshWorkload LaunchProgramAsync(distributed::MeshDevice& mesh_device, Program&& program) {

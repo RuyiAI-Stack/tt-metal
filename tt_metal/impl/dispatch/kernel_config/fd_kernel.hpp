@@ -6,10 +6,14 @@
 
 #include <tt-metalium/workload/program.hpp>
 #include <tt-metalium/workload/legacy/kernel_types.hpp>
+#include <cstddef>
 #include <cstdint>
+#include <filesystem>
 #include <functional>
 #include <map>
+#include <optional>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include <tt_stl/assert.hpp>
@@ -179,6 +183,8 @@ public:
 
     tt::tt_fabric::ControlPlane& get_control_plane_ref() const;
     const DispatchQueryManager& get_dispatch_query_manager_ref() const;
+    static std::optional<std::vector<std::byte>> read_prebuilt_cq_elf(
+        const std::filesystem::path& prebuilt_dir, const std::string& stem, std::string_view proc_name);
 
 protected:
     const DispatchMemMap& get_dispatch_mem_map() const;

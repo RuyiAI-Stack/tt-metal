@@ -7,6 +7,8 @@
 #include <chrono>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
+#include <optional>
 #include <string>
 #include <thread>
 #include <tuple>
@@ -104,6 +106,8 @@ public:
 
     MockCqBacking(MetalEnvImpl& env, MetalContext& ctx, ChipId device_id, uint8_t num_hw_cqs) :
         CqBacking(env, ctx, device_id),
+        channel_(env.get_cluster().get_assigned_channel_for_device(device_id)),
+        offline_host_cq_size_(env.get_descriptor().offline_host_cq_size),
         buffer_(std::make_unique<char[]>(static_cast<size_t>(num_hw_cqs) * kMockCqRegionSize)) {
         const uint32_t max_command_size_B = ctx.dispatch_mem_map().max_prefetch_command_size();
         TT_FATAL(
@@ -111,10 +115,50 @@ public:
             "Mock issue queue of {} B can't hold a {} B prefetch command",
             kMockCqSize,
             max_command_size_B);
+        if (offline_host_cq_size_.has_value()) {
+            const uint32_t cq_size_B = *offline_host_cq_size_;
+            const auto& mem_map = ctx.dispatch_mem_map();
+            const uint32_t cq_start = mem_map.get_host_command_queue_addr(CommandQueueHostAddrType::UNRESERVED);
+            const uint32_t align_B = env.get_hal().get_alignment(HalMemType::HOST);
+            TT_FATAL(
+                num_hw_cqs > 0 && cq_size_B > cq_start,
+                "offline_host_cq_size ({} B) must exceed host CQ reserved prefix ({} B)",
+                cq_size_B,
+                cq_start);
+            const uint64_t channel_base =
+                static_cast<uint64_t>(DispatchSettings::MAX_HUGEPAGE_SIZE) * get_umd_channel(channel_) +
+                static_cast<uint64_t>(channel_ >> 2) * DispatchSettings::MAX_DEV_CHANNEL_SIZE;
+            TT_FATAL(
+                channel_base + static_cast<uint64_t>(num_hw_cqs) * cq_size_B <= std::numeric_limits<uint32_t>::max(),
+                "offline_host_cq_size ({} B x {} CQs at channel {}) overflows 32-bit CQ address space",
+                cq_size_B,
+                num_hw_cqs,
+                channel_);
+            const uint32_t completion_size_B =
+                (((cq_size_B - cq_start) / DispatchSettings::TRANSFER_PAGE_SIZE) / 4) *
+                DispatchSettings::TRANSFER_PAGE_SIZE;
+            const uint32_t issue_size_B = (cq_size_B - cq_start) - completion_size_B;
+            TT_FATAL(
+                completion_size_B > 0 && (completion_size_B % align_B) == 0 && (issue_size_B % align_B) == 0,
+                "offline_host_cq_size ({} B) yields invalid/unaligned issue ({} B) or completion ({} B) region for {} B alignment",
+                cq_size_B,
+                issue_size_B,
+                completion_size_B,
+                align_B);
+            const uint64_t min_issue_size_B =
+                static_cast<uint64_t>(mem_map.max_prefetch_command_size()) *
+                (mem_map.prefetch_q_entries() + 1U + PrefetchConstants::PREFETCH_MAX_OUTSTANDING_PCIE_READS);
+            TT_FATAL(
+                min_issue_size_B <= issue_size_B,
+                "offline_host_cq_size ({} B) yields issue queue size {} B smaller than minimum {} B",
+                cq_size_B,
+                issue_size_B,
+                min_issue_size_B);
+        }
         set_layout(Layout{
             .host_base = buffer_.get(),
             .cq_addr_base = 0,
-            .cq_size = kMockCqRegionSize,
+            .cq_size = offline_host_cq_size_.value_or(kMockCqRegionSize),
             .issue_alignment = env.get_hal().get_alignment(HalMemType::HOST),
         });
         log_debug(tt::LogMetal, "CqBacking: Initialized with a host buffer for mock device");
@@ -123,6 +167,14 @@ public:
     std::vector<SystemMemoryCQInterface> make_cq_interfaces(uint8_t num_hw_cqs) const override {
         std::vector<SystemMemoryCQInterface> cq_interfaces;
         cq_interfaces.reserve(num_hw_cqs);
+        if (offline_host_cq_size_.has_value()) {
+            const uint32_t cq_start =
+                ctx_.dispatch_mem_map().get_host_command_queue_addr(CommandQueueHostAddrType::UNRESERVED);
+            for (uint8_t cq_id = 0; cq_id < num_hw_cqs; cq_id++) {
+                cq_interfaces.emplace_back(channel_, cq_id, cq_size(), cq_start, issue_alignment());
+            }
+            return cq_interfaces;
+        }
         for (uint8_t cq_id = 0; cq_id < num_hw_cqs; cq_id++) {
             cq_interfaces.emplace_back(cq_id, cq_id * kMockCqRegionSize, kMockCqSize, kMockCqSize);
         }
@@ -130,6 +182,9 @@ public:
     }
 
     void copy_to_issue_queue(void* dst, const void* src, uint32_t size_B) const override {
+        TT_FATAL(
+            !offline_host_cq_size_.has_value(),
+            "Offline CQ sizing backing is metadata-only and does not support host CQ memory I/O");
         std::memcpy(dst, src, size_B);
     }
 
@@ -148,6 +203,9 @@ public:
     }
 
     void read_cq_memory(void* dst, uint32_t size_B, uint32_t cq_addr) const override {
+        TT_FATAL(
+            !offline_host_cq_size_.has_value(),
+            "Offline CQ sizing backing is metadata-only and does not support host CQ memory I/O");
         std::memcpy(dst, host_ptr(cq_addr), size_B);
     }
 
@@ -156,6 +214,8 @@ public:
     uint32_t read_host_cq_word(uint8_t, uint32_t, bool) const override { return 0; }
 
 private:
+    const uint16_t channel_;
+    std::optional<uint32_t> offline_host_cq_size_;
     std::unique_ptr<char[]> buffer_;
 };
 

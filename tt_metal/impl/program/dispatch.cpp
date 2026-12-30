@@ -17,6 +17,7 @@
 #include <tt-metalium/mesh/allocator.hpp>
 #include <tt-metalium/execution/mesh_command_queue.hpp>
 #include <algorithm>
+#include <array>
 #include <cstdint>
 #include <cstdlib>
 #include <functional>
@@ -2041,6 +2042,121 @@ private:
     std::vector<HostMemDeviceCommand> kernel_bins_unicast_cmds;
 };
 
+class PreGoZeroCommandGenerator {
+public:
+    void construct_commands(
+        const MetalContext& metal_ctx,
+        IDevice* device,
+        const CommandConstants& constants,
+        const ProgramImpl& program,
+        DeviceCommandCalculator& calculator) {
+        const auto& spec = program.pre_go_zero_spec();
+        if (spec.empty()) {
+            return;
+        }
+        const auto& hal = metal_ctx.hal();
+        const uint32_t pcie_align = hal.get_alignment(HalMemType::HOST);
+        const uint32_t l1_align = hal.get_alignment(HalMemType::L1);
+        const uint32_t hdr_bytes = static_cast<uint32_t>(sizeof(CQPrefetchCmd) + sizeof(CQDispatchCmdLarge));
+        const uint32_t max_prefetch = (constants.max_prefetch_command_size / pcie_align) * pcie_align;
+        TT_FATAL(max_prefetch >= hdr_bytes + l1_align, "max_prefetch_command_size too small for PreGoZeroSpec");
+        const uint32_t max_chunk = ((max_prefetch - hdr_bytes) / l1_align) * l1_align;
+        const uint64_t l1_base = hal.get_dev_addr(HalProgrammableCoreType::TENSIX, HalL1MemAddrType::BASE);
+        const uint64_t l1_limit = l1_base + hal.get_dev_size(HalProgrammableCoreType::TENSIX, HalL1MemAddrType::BASE);
+        const uint64_t l1_unreserved = device->allocator_impl()->get_config().l1_unreserved_base;
+
+        for (const auto& region : spec.l1_regions) {
+            TT_FATAL(!region.cores.empty() && region.size_bytes > 0, "Invalid PreGoL1ZeroRegion");
+            TT_FATAL(region.l1_address % l1_align == 0 && region.size_bytes % sizeof(uint32_t) == 0,
+                     "PreGoL1ZeroRegion address/size alignment violation");
+            TT_FATAL(
+                region.l1_address >= l1_unreserved &&
+                    static_cast<uint64_t>(region.l1_address) + region.size_bytes <= l1_limit,
+                "PreGoL1ZeroRegion [{:#x}, +{:#x}) is outside worker unreserved L1 [{:#x}, {:#x})",
+                region.l1_address,
+                region.size_bytes,
+                l1_unreserved,
+                l1_limit);
+            for (const auto& dst : extract_dst_noc_multicast_info(device, region.cores.ranges(), CoreType::WORKER)) {
+                const auto& cr = std::get<CoreRange>(dst.cores);
+                const bool mcast = dst.num_dests > 1;
+                const uint32_t noc_xy = mcast ? device->get_noc_multicast_encoding(constants.noc_index, cr)
+                                              : device->get_noc_unicast_encoding(constants.noc_index, cr.start_coord);
+                const uint8_t mcast_dests = mcast ? static_cast<uint8_t>(dst.num_dests) : uint8_t{0};
+                for (uint32_t off = 0; off < region.size_bytes;) {
+                    const uint32_t chunk = std::min(region.size_bytes - off, max_chunk);
+                    max_fill_payload_bytes_ = std::max(max_fill_payload_bytes_, chunk);
+                    if (mcast_dests > 0) {
+                        calculator.add_dispatch_wait();
+                    }
+                    calculator.add_dispatch_write_linear<true, true>(chunk);
+                    commands_.push_back(
+                        {mcast_dests, noc_xy, region.l1_address + off, chunk, mcast_dests > 0, region.fill_value_u32});
+                    off += chunk;
+                }
+            }
+        }
+        // Overlay word stores require source/destination congruence mod 16; use packed-unicast discard lane prefix.
+        for (const auto& counter : spec.stream_counters) {
+            TT_FATAL(!counter.cores.empty() && counter.reg_address % sizeof(uint32_t) == 0,
+                     "Invalid PreGoStreamCounterZero");
+            const uint32_t prefix = counter.reg_address % dev_msgs::TT_ARCH_MAX_NOC_WRITE_ALIGNMENT;
+            for (const auto& range : counter.cores.ranges()) {
+                for (const auto& core : range) {
+                    auto& writes = stream_writes_.emplace_back();
+                    if (prefix) {
+                        writes.push_back({0, CQ_DISPATCH_CMD_PACKED_WRITE_LARGE_UNICAST_ADDR_DISCARD, prefix});
+                    }
+                    const auto worker = device->virtual_core_from_logical_core(core, CoreType::WORKER);
+                    writes.push_back(
+                        {device->get_noc_unicast_encoding(constants.noc_index, worker),
+                         counter.reg_address,
+                         sizeof(uint32_t)});
+                    calculator.add_dispatch_write_packed_large_unicast(writes.size(), prefix + sizeof(uint32_t));
+                }
+            }
+        }
+    }
+
+    void assemble_commands(HostMemDeviceCommand& seq) const {
+        std::vector<uint32_t> payload(max_fill_payload_bytes_ / sizeof(uint32_t), 0);
+        uint32_t current_fill = 0;
+        for (const auto& cmd : commands_) {
+            if (cmd.barrier_before_write) {
+                seq.add_dispatch_wait(CQ_DISPATCH_CMD_WAIT_FLAG_BARRIER, 0, 0, 0, /*cq_id=*/0);
+            }
+            if (cmd.fill_value_u32 != current_fill) {
+                current_fill = cmd.fill_value_u32;
+                std::fill(payload.begin(), payload.end(), current_fill);
+            }
+            seq.add_dispatch_write_linear<true, true>(
+                cmd.num_mcast_dests, cmd.noc_xy_addr, cmd.addr, cmd.size_bytes, payload.data(), DISPATCH_WRITE_OFFSET_ZERO);
+        }
+        const std::array<uint8_t, dev_msgs::TT_ARCH_MAX_NOC_WRITE_ALIGNMENT> zero_word_lane{};
+        for (const auto& writes : stream_writes_) {
+            const uint32_t payload_bytes = writes.back().addr % zero_word_lane.size() + sizeof(uint32_t);
+            seq.add_dispatch_write_packed_large_unicast(
+                CQ_DISPATCH_CMD_PACKED_WRITE_LARGE_TYPE_CBS_SEMS_CRTAS, sizeof(uint32_t), writes.size(), writes,
+                {ttsl::Span<const uint8_t>(zero_word_lane.data(), payload_bytes)}, nullptr);
+        }
+    }
+
+    bool has_commands() const { return !commands_.empty() || !stream_writes_.empty(); }
+
+private:
+    struct WriteCmd {
+        uint8_t num_mcast_dests = 0;
+        uint32_t noc_xy_addr = 0;
+        uint32_t addr = 0;
+        uint32_t size_bytes = 0;
+        bool barrier_before_write = false;
+        uint32_t fill_value_u32 = 0;
+    };
+    std::vector<WriteCmd> commands_;
+    std::vector<std::vector<CQDispatchWritePackedLargeUnicastSubCmd>> stream_writes_;
+    uint32_t max_fill_payload_bytes_ = 0;
+};
+
 class BatchedTransferGenerator {
 public:
     // Construct and optimal set of CQDispatchWritePackedLargeSubCmds from the
@@ -2538,6 +2654,10 @@ void assemble_device_commands(
     BatchedTransferGenerator absolute_cross_node_config_generator;
     absolute_cross_node_config_generator.construct_commands(
         metal_ctx, absolute_cross_node_config_transfers, program_config_buffer_calculator);
+    PreGoZeroCommandGenerator pre_go_zero_generator;
+    pre_go_zero_generator.construct_commands(
+        metal_ctx, mesh_device, constants, program, program_config_buffer_calculator);
+    program_command_sequence.has_pre_go_zero_writes = pre_go_zero_generator.has_commands();
 
     program_command_sequence.program_config_buffer_command_sequence =
         HostMemDeviceCommand(metal_ctx, program_config_buffer_calculator.write_offset_bytes());
@@ -2548,6 +2668,7 @@ void assemble_device_commands(
         program_command_sequence,
         program_command_sequence.program_config_buffer_command_sequence,
         DISPATCH_WRITE_OFFSET_ZERO);
+    pre_go_zero_generator.assemble_commands(program_command_sequence.program_config_buffer_command_sequence);
 
     // Cache direct destinations for launch-time CB updates. Core-range membership and buffer
     // indices are fixed after program finalization, so re-enqueue only needs to refresh values.
@@ -2610,7 +2731,7 @@ void assemble_device_commands(
     TT_ASSERT(
         program_command_sequence.program_binary_command_sequence.size_bytes() ==
         program_command_sequence.program_binary_command_sequence.write_offset_bytes());
-    if (use_prefetcher_cache) {
+    if (use_prefetcher_cache && !program_transfer_info.kernel_bins.empty()) {
         program_command_sequence.kernel_bins_base_addr = program.get_kernels_buffer(*mesh_device)->address();
     }
 
@@ -2657,6 +2778,27 @@ void assemble_device_commands(
     TT_ASSERT(
         program_command_sequence.go_msg_command_sequence.size_bytes() ==
         program_command_sequence.go_msg_command_sequence.write_offset_bytes());
+
+    const auto validate_prefetch_frames = [&](const HostMemDeviceCommand& cmds) {
+        if (cmds.size_bytes() <= constants.max_prefetch_command_size) {
+            return;
+        }
+        for (uint32_t offset = 0; offset < cmds.size_bytes();) {
+            offset += cmds.fetch_size_bytes(offset, constants.max_prefetch_command_size);
+        }
+    };
+    validate_prefetch_frames(program_command_sequence.preamble_command_sequence);
+    for (const auto& stall_cmds : program_command_sequence.stall_command_sequences) {
+        validate_prefetch_frames(stall_cmds);
+    }
+    for (const auto& rta_cmds : program_command_sequence.runtime_args_command_sequences) {
+        validate_prefetch_frames(rta_cmds);
+    }
+    validate_prefetch_frames(program_command_sequence.program_config_buffer_command_sequence);
+    validate_prefetch_frames(program_command_sequence.program_binary_command_sequence);
+    validate_prefetch_frames(program_command_sequence.wait_barrier_command_sequence);
+    validate_prefetch_frames(program_command_sequence.launch_msg_command_sequence);
+    validate_prefetch_frames(program_command_sequence.go_msg_command_sequence);
 
     if (tt::LoggerRegistry::instance().get(tt::LogDispatch)->should_log(spdlog::level::trace)) {
         log_trace(tt::LogDispatch, "---------- Command Sequence Summary ----------");
@@ -3214,9 +3356,19 @@ void for_each_program_command_sequence_chunk_impl(
     bool stall_before_program,
     bool send_binary,
     const ProcessChunk& process_chunk) {
-    auto process_commands = [&](const auto& commands) {
-        if (commands.size_bytes() != 0) {
-            process_chunk(commands.data(), commands.size_bytes());
+    const uint32_t max_fetch = program_command_sequence.ctx->dispatch_mem_map().max_prefetch_command_size();
+    auto process_commands = [&](const HostMemDeviceCommand& commands) {
+        if (commands.size_bytes() <= max_fetch) {
+            if (commands.size_bytes()) {
+                process_chunk(commands.data(), commands.size_bytes());
+            }
+            return;
+        }
+        const auto* data = static_cast<const uint8_t*>(commands.data());
+        for (uint32_t offset = 0; offset < commands.size_bytes();) {
+            const uint32_t bytes = commands.fetch_size_bytes(offset, max_fetch);
+            process_chunk(data + offset, bytes);
+            offset += bytes;
         }
     };
 
@@ -3249,7 +3401,8 @@ void for_each_program_command_sequence_chunk_impl(
             process_commands(program_command_sequence.program_binary_setup_prefetcher_cache_command);
         }
         process_commands(program_command_sequence.program_binary_command_sequence);
-    } else {
+    }
+    if (!send_binary || program_command_sequence.has_pre_go_zero_writes) {
         // Write the wait barrier before writing launch messages.
         process_commands(program_command_sequence.wait_barrier_command_sequence);
     }

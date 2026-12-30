@@ -34,6 +34,24 @@ TEST_F(DeviceCommandTest, CPU_AddDispatchWait) {
     EXPECT_EQ(command.size_bytes(), command.write_offset_bytes());
 }
 
+TEST_F(DeviceCommandTest, CPU_BoundFetchEntriesAtPrefetchFrames) {
+    DeviceCommandCalculator calculator(ctx_);
+    calculator.add_dispatch_wait();
+    const uint32_t frame_size = calculator.write_offset_bytes();
+    HostMemDeviceCommand command(ctx_, 3 * frame_size);
+    for (unsigned i = 0; i < 3; ++i) {
+        command.add_dispatch_wait(0, 0, 0, i);
+    }
+    auto copy = command;
+    auto moved = std::move(copy);
+    EXPECT_EQ(moved.fetch_size_bytes(0, 3 * frame_size), 3 * frame_size);
+    EXPECT_EQ(moved.fetch_size_bytes(0, 2 * frame_size), 2 * frame_size);
+    EXPECT_EQ(moved.fetch_size_bytes(0, 2 * frame_size - 1), frame_size);
+    EXPECT_EQ(moved.fetch_size_bytes(frame_size, 2 * frame_size - 1), frame_size);
+    EXPECT_EQ(moved.fetch_size_bytes(2 * frame_size, 2 * frame_size - 1), frame_size);
+    EXPECT_ANY_THROW(moved.fetch_size_bytes(0, frame_size - 1));
+}
+
 TEST_F(DeviceCommandTest, CPU_AddDispatchWaitWithPrefetchStall) {
     DeviceCommandCalculator calculator(ctx_);
     calculator.add_dispatch_wait_with_prefetch_stall();
