@@ -684,6 +684,13 @@ KernelHandle CreateKernel(
     return CreateEthernetKernel(program, kernel_src, core_ranges, config);
 }
 
+KernelHandle detail::CreateSdkEthernetKernel(
+    Program& program, const std::string& resource, const CoreRangeSet& cores, const EthernetConfig& config) {
+    ValidateKernelConfigDefines(config.defines);
+    auto& options = MetalContext::instance(program.impl().get_context_id()).rtoptions();
+    return CreateEthernetKernel(program, KernelSource::from_sdk_resource(options, resource), cores, config);
+}
+
 KernelHandle CreateKernelFromString(
     Program& program,
     const std::string& kernel_src_code,
@@ -994,13 +1001,22 @@ PrecompiledKernelNotFoundError::PrecompiledKernelNotFoundError(
     size_t compile_hash,
     std::string precompiled_dir,
     PrecompiledKernelConfig::FallbackPolicy fallback_policy) :
+    PrecompiledKernelNotFoundError(
+        std::move(kernel_name), compile_hash, std::move(precompiled_dir), fallback_policy, {}) {}
+
+PrecompiledKernelNotFoundError::PrecompiledKernelNotFoundError(
+    std::string kernel_name,
+    size_t compile_hash,
+    std::string precompiled_dir,
+    PrecompiledKernelConfig::FallbackPolicy fallback_policy,
+    std::string variant_description) :
     std::runtime_error(fmt::format(
         "Precompiled kernel binary not found. Kernel: \"{}\", compile_hash: {:#x}, searched in: \"{}\". "
-        "Either build/install the offline binaries there, set PrecompiledKernelConfig::fallback_policy to "
-        "JitCompile, or catch PrecompiledKernelNotFoundError for details.",
+        "Required variant {}",
         kernel_name,
         compile_hash,
-        precompiled_dir)),
+        precompiled_dir,
+        variant_description)),
     kernel_name_(std::move(kernel_name)),
     compile_hash_(compile_hash),
     precompiled_dir_(std::move(precompiled_dir)),

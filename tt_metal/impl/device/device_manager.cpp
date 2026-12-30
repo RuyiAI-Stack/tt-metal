@@ -547,6 +547,11 @@ const std::unordered_set<CoreCoord>& DeviceManager::get_virtual_dispatch_cores(C
     return dispatch_kernel_initializer->get_virtual_dispatch_cores(dev_id);
 }
 
+std::unique_ptr<Program> DeviceManager::compile_offline_dispatch_program(Device* device) {
+    auto& dispatch = static_cast<DispatchKernelInitializer&>(*initializers_.at(DispatchKernelInitializer::key));
+    return dispatch.compile_offline(device);
+}
+
 const std::unordered_set<CoreCoord>& DeviceManager::get_virtual_dispatch_routing_cores(ChipId dev_id) const {
     if (!initializers_.contains(DispatchKernelInitializer::key)) {
         // Dispatch firmware is not initialized in minimal mode

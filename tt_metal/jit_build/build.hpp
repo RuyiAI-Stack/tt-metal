@@ -76,10 +76,12 @@ public:
         uint64_t build_key,
         const JitDeviceConfig& config,
         const tt::llrt::RunTimeOptions& rtoptions,
-        const std::map<std::string, std::string>& device_kernel_defines);
+        const std::map<std::string, std::string>& device_kernel_defines,
+        bool allow_missing_toolchain = false, std::string producer_compiler_identity = {});
 
     tt::ARCH get_arch() const { return arch_; }
     uint32_t get_max_dfbs() const { return max_dfbs_; };
+    uint32_t get_l1_alignment() const { return l1_alignment_; }
     const tt::llrt::RunTimeOptions& get_rtoptions() const { return *rtoptions_; }
     const std::string& get_root_path() const { return root_; }
     const std::string& get_out_root_path() const { return out_root_; }
@@ -89,6 +91,7 @@ public:
         return out_firmware_root_;
     }  // Path to the firmware directory for this device
     uint64_t get_build_key() const { return build_key_; }
+    const std::string& compiler_identity() const { return compiler_identity_; }
     // The "-DNAME[=VALUE] " flags every kernel build gets (debug tools, profiler, device defines).
     const std::string& get_defines() const { return defines_; }
 
@@ -102,6 +105,7 @@ private:
 
     tt::ARCH arch_{tt::ARCH::Invalid};
     uint32_t max_dfbs_{};
+    uint32_t l1_alignment_{16};
 
     // Paths
     std::string root_;
@@ -113,6 +117,7 @@ private:
     // Tools
     std::string gpp_;
     std::string gpp_include_dir_;
+    bool no_jit_{false};
 
     // Compilation options
     std::string cflags_;
@@ -121,6 +126,7 @@ private:
     std::string lflags_;
 
     std::uint64_t build_key_{};
+    std::string compiler_identity_;
 };
 
 // All the state used for a build in an abstract base class

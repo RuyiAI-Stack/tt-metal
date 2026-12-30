@@ -33,6 +33,8 @@ public:
     // Populate the FD kernels only. This will cause dispatch cores to be allocated in dispatch_core_manager
     void populate_fd_kernels_only(const std::vector<Device*>& devices);
 
+    std::unique_ptr<Program> compile_offline(Device* device);
+
 private:
     void compile_dispatch_kernels();
 

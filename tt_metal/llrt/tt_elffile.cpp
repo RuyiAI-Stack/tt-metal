@@ -66,18 +66,17 @@ using namespace ll_api;
 
 class ElfFile::Impl {
 private:
-    ElfFile& owner_;
+    ElfFile* owner_;
 
 protected:
-    // This is a view of the caller's object, which must remain live
-    // for the lifetime of this object. (As that's the case anyway,
-    // there's no burden on the caller). See the document on
-    // ReadImage's declaration.
-    const std::string_view path_;
+    // A diagnostic label, owned independently of the input path or bytes.
+    const std::string path_;
 
 public:
-    Impl(ElfFile& owner, std::string_view path) : owner_(owner), path_(path) {}
+    Impl(ElfFile& owner, std::string_view path) : owner_(&owner), path_(path) {}
     virtual ~Impl() = default;
+
+    void Rebind(ElfFile& owner) noexcept { owner_ = &owner; }
 
 public:
     Impl(const Impl&) = delete;
@@ -87,6 +86,7 @@ public:
 
 public:
     static Impl* Make(ElfFile& owner, const std::string& path);
+    static Impl* FromContents(ElfFile& owner, std::string_view label);
 
 public:
     virtual void LoadImage() = 0;
@@ -98,8 +98,8 @@ public:
     virtual std::span<std::byte> GetSectionContents(std::string_view name, uint64_t& virtual_address) const = 0;
 
 private:
-    [[nodiscard]] auto GetSegments() const -> std::vector<Segment>& { return owner_.segments_; }
-    [[nodiscard]] auto GetContents() const -> std::span<std::byte>& { return owner_.contents_; }
+    [[nodiscard]] auto GetSegments() const -> std::vector<Segment>& { return owner_->segments_; }
+    [[nodiscard]] auto GetContents() const -> std::span<std::byte>& { return owner_->contents_; }
     void TrimSegments(std::span<const std::uint32_t>);
 
 private:
@@ -134,11 +134,25 @@ public:
             TT_THROW(
                 "{}: an emulated kernel's binary must be a shared object, but its ELF type is {}", path_, hdr.e_type);
         }
-        if (!hdr.e_shoff || hdr.e_shentsize != sizeof(Shdr) ||
-            (hdr.e_shoff + hdr.e_shnum * sizeof(Shdr) > GetContents().size()) || hdr.e_shstrndx >= hdr.e_shnum) {
+        if (!hdr.e_shoff || hdr.e_shentsize != sizeof(Shdr) || hdr.e_shoff > GetContents().size() ||
+            static_cast<uint64_t>(hdr.e_shnum) * sizeof(Shdr) > GetContents().size() - hdr.e_shoff ||
+            hdr.e_shstrndx >= hdr.e_shnum) {
             TT_THROW("{}: sections are missing or malformed", path_);
         }
         shdrs_ = std::span(ByteOffset<Shdr>(GetContents().data(), hdr.e_shoff), hdr.e_shnum);
+        const auto& shstr = GetShdr(hdr.e_shstrndx);
+        if (shstr.sh_type == SHT_NOBITS || shstr.sh_offset > GetContents().size() || shstr.sh_size == 0 ||
+            shstr.sh_size > GetContents().size() - shstr.sh_offset ||
+            *ByteOffset<const char>(GetContents().data(), shstr.sh_offset + shstr.sh_size - 1) != '\0') {
+            TT_THROW("{}: string table is missing or malformed", path_);
+        }
+        for (const auto& section : GetShdrs()) {
+            if (section.sh_type != SHT_NOBITS &&
+                (section.sh_offset > GetContents().size() ||
+                 section.sh_size > GetContents().size() - section.sh_offset)) {
+                TT_THROW("{}: section payload exceeds ELF image bounds", path_);
+            }
+        }
     }
     virtual void WeakenDataSymbols(std::span<const std::string_view> strong_names) override;
     virtual void ObjectifyExecutable() override;
@@ -162,13 +176,27 @@ private:
     [[nodiscard]] auto GetShdr(unsigned ix) const -> const Shdr& { return shdrs_[ix]; }
     using Impl::GetContents;
     [[nodiscard]] auto GetContents(const Phdr& phdr) const -> std::span<std::byte> {
+        if (phdr.p_offset > GetContents().size() || phdr.p_filesz > GetContents().size() - phdr.p_offset) {
+            TT_THROW("{}: segment payload exceeds ELF image bounds", path_);
+        }
         return GetContents().subspan(phdr.p_offset, phdr.p_filesz);
     }
     [[nodiscard]] auto GetContents(const Shdr& shdr) const -> std::span<std::byte> {
+        if (shdr.sh_type == SHT_NOBITS) {
+            return {};
+        }
+        if (shdr.sh_offset > GetContents().size() || shdr.sh_size > GetContents().size() - shdr.sh_offset) {
+            TT_THROW("{}: section payload exceeds ELF image bounds", path_);
+        }
         return GetContents().subspan(shdr.sh_offset, shdr.sh_size);
     }
     [[nodiscard]] auto GetString(size_t offset, const Shdr& shdr) const -> const char* {
-        return ByteOffset<char const>(GetContents(shdr).data(), offset);
+        auto section = GetContents(shdr);
+        if (section.empty() || offset >= section.size() ||
+            *ByteOffset<const char>(section.data(), section.size() - 1) != '\0') {
+            TT_THROW("{}: string table offset {:#x} out of bounds", path_, offset);
+        }
+        return ByteOffset<char const>(section.data(), offset);
     }
     [[nodiscard]] auto GetName(const Shdr& shdr) const -> const char* {
         return GetString(shdr.sh_name, GetShdr(GetHeader().e_shstrndx));
@@ -278,12 +306,39 @@ private:
     }
 };
 
-ElfFile::~ElfFile() {
+ElfFile::ElfFile(ElfFile&& s) noexcept : pimpl_(s.pimpl_), contents_(s.contents_), segments_(std::move(s.segments_)) {
+    s.contents_ = std::span<std::byte>();
+    s.pimpl_ = nullptr;
+    if (pimpl_ != nullptr) {
+        pimpl_->Rebind(*this);
+    }
+}
+
+ElfFile& ElfFile::operator=(ElfFile&& s) noexcept {
+    if (this != &s) {
+        std::swap(contents_, s.contents_);
+        std::swap(segments_, s.segments_);
+        std::swap(pimpl_, s.pimpl_);
+        if (pimpl_ != nullptr) {
+            pimpl_->Rebind(*this);
+        }
+        if (s.pimpl_ != nullptr) {
+            s.pimpl_->Rebind(s);
+        }
+    }
+    return *this;
+}
+
+void ElfFile::Reset() noexcept {
     ReleaseImpl();
     if (!contents_.empty()) {
         munmap(contents_.data(), contents_.size());
+        contents_ = std::span<std::byte>();
     }
+    segments_.clear();
 }
+
+ElfFile::~ElfFile() { Reset(); }
 
 std::span<std::byte> ElfFile::GetSectionContents(std::string_view section_name, uint64_t& virtual_address) const {
     if (pimpl_ == nullptr) {
@@ -298,11 +353,29 @@ void ElfFile::ReleaseImpl() {
 }
 
 void ElfFile::ReadImage(const std::string& path) {
+    Reset();
     pimpl_ = Impl::Make(*this, path);
     pimpl_->LoadImage();
 }
 
+void ElfFile::ReadImage(std::span<const std::byte> image, std::string_view label) {
+    Reset();
+    if (image.empty()) {
+        TT_THROW("{}: empty ELF image", label);
+    }
+    const size_t alloc_size = (image.size() + sizeof(uint32_t) - 1) & ~(sizeof(uint32_t) - 1);
+    void* buffer = mmap(nullptr, alloc_size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (buffer == MAP_FAILED) {
+        TT_THROW("{}: cannot allocate memory for elf image: {}", label, strerror(errno));
+    }
+    std::memcpy(buffer, image.data(), image.size());
+    contents_ = std::span(reinterpret_cast<std::byte*>(buffer), image.size());
+    pimpl_ = Impl::FromContents(*this, label);
+    pimpl_->LoadImage();
+}
+
 void ElfFile::ReadSections(const std::string& path) {
+    Reset();
     pimpl_ = Impl::Make(*this, path);
     pimpl_->LoadSections();
 }
@@ -331,6 +404,38 @@ bool ElfFile::IsHostSharedObject(const std::string& path) {
     return host_machine != EM_NONE && half(EI_NIDENT) == ET_DYN && half(EI_NIDENT + 2) == host_machine;
 }
 
+ElfFile::Impl* ElfFile::Impl::FromContents(ElfFile& owner, std::string_view label) {
+    if (owner.contents_.size() < EI_NIDENT) {
+        TT_THROW("{}: truncated ELF identification header", label);
+    }
+
+    // Sniff the header
+    const unsigned char* ident = reinterpret_cast<const unsigned char*>(owner.contents_.data());
+
+    // Make sure it's ELF ...
+    if (!(ident[EI_MAG0] == 0x7f && ident[EI_MAG1] == 'E' && ident[EI_MAG2] == 'L' && ident[EI_MAG3] == 'F')) {
+        TT_THROW("{}: no ELF magic found", label);
+    }
+
+    // ... of the expected address size, endianness and version
+    bool is_32 = ident[EI_CLASS] == ELFCLASS32;
+    bool is_64 = ident[EI_CLASS] == ELFCLASS64;
+    if (!(is_32 || is_64) || !(ident[EI_DATA] == ELFDATA2LSB && ident[EI_VERSION] == EV_CURRENT)) {
+        TT_THROW("{}: incompatible address size or endianness", label);
+    }
+
+    const size_t ehdr_size = is_64 ? sizeof(Elf64_Ehdr) : sizeof(Elf32_Ehdr);
+    if (owner.contents_.size() < ehdr_size) {
+        TT_THROW("{}: truncated ELF header", label);
+    }
+
+    if (is_64) {
+        return new Elf<true>(owner, label);
+    } else {
+        return new Elf<false>(owner, label);
+    }
+}
+
 ElfFile::Impl* ElfFile::Impl::Make(ElfFile& owner, const std::string& path) {
     int fd = open(path.c_str(), O_RDONLY | O_CLOEXEC);
     struct stat st{};
@@ -347,27 +452,7 @@ ElfFile::Impl* ElfFile::Impl::Make(ElfFile& owner, const std::string& path) {
     }
 
     owner.contents_ = std::span(reinterpret_cast<std::byte*>(buffer), st.st_size);
-
-    // Sniff the header
-    const unsigned char* ident = reinterpret_cast<const unsigned char*>(buffer);
-
-    // Make sure it's ELF ...
-    if (!(ident[EI_MAG0] == 0x7f && ident[EI_MAG1] == 'E' && ident[EI_MAG2] == 'L' && ident[EI_MAG3] == 'F')) {
-        TT_THROW("{}: no ELF magic found", path);
-    }
-
-    // ... of the expected address size, endianness and version
-    bool is_32 = ident[EI_CLASS] == ELFCLASS32;
-    bool is_64 = ident[EI_CLASS] == ELFCLASS64;
-    if (!(is_32 || is_64) || !(ident[EI_DATA] == ELFDATA2LSB && ident[EI_VERSION] == EV_CURRENT)) {
-        TT_THROW("{}: incompatible address size or endianness", path);
-    }
-
-    if (is_64) {
-        return new Elf<true>(owner, path);
-    } else {
-        return new Elf<false>(owner, path);
-    }
+    return FromContents(owner, path);
 }
 
 void ElfFile::WriteImage(std::string const& path) {
@@ -411,7 +496,14 @@ void ElfFile::Impl::TrimSegments(std::span<const std::uint32_t> info) {
 
             --segment_iter;
             if (segment_iter->address == vma) {
+                if (info[ix + 1] < vma) {
+                    TT_THROW("{}: invalid reversed segment trim bounds [{:#x}, {:#x})", path_, vma, info[ix + 1]);
+                }
                 if (uint32_t trim = info[ix + 1] - vma) {
+                    if ((trim % sizeof(uint32_t)) != 0 || trim > segment_iter->membytes ||
+                        (trim / sizeof(uint32_t)) > segment_iter->contents.size()) {
+                        TT_THROW("{}: invalid segment trim {:#x} at {:#x}", path_, trim, vma);
+                    }
                     if (segment_iter->lma == segment_iter->address) {
                         // Keep the LMA matching
                         segment_iter->lma += trim;
@@ -447,7 +539,7 @@ void ElfFile::Impl::TrimSegments(std::span<const std::uint32_t> info) {
                                                                    : "globals and/or thread_local variables");
                 }
                 if (!segment_iter->membytes) {
-                    GetSegments().erase(segment_iter);
+                    segment_iter = GetSegments().erase(segment_iter);
                 }
                 break;
             }
@@ -468,16 +560,24 @@ void ElfFile::Impl::Elf<Is64>::LoadImage() {
     }
 
     if (!hdr.e_phoff || hdr.e_phoff & (sizeof(address_t) - 1) || hdr.e_phentsize != sizeof(Phdr) ||
-        (hdr.e_phoff + hdr.e_phnum * sizeof(Phdr) > GetContents().size())) {
+        hdr.e_phoff > GetContents().size() ||
+        static_cast<uint64_t>(hdr.e_phnum) * sizeof(Phdr) > GetContents().size() - hdr.e_phoff) {
         TT_THROW("{}: PHDRS are missing or malformed", path_);
     }
     phdrs_ = std::span(ByteOffset<Phdr>(GetContents().data(), hdr.e_phoff), hdr.e_phnum);
     if (!hdr.e_shoff || hdr.e_shoff & (sizeof(address_t) - 1) || hdr.e_shentsize != sizeof(Shdr) ||
-        (hdr.e_shoff + hdr.e_shnum * sizeof(Shdr) > GetContents().size())) {
+        hdr.e_shoff > GetContents().size() ||
+        static_cast<uint64_t>(hdr.e_shnum) * sizeof(Shdr) > GetContents().size() - hdr.e_shoff) {
         TT_THROW("{}: sections are missing or malformed", path_);
     }
     shdrs_ = std::span(ByteOffset<Shdr>(GetContents().data(), hdr.e_shoff), hdr.e_shnum);
     if (!hdr.e_shstrndx || hdr.e_shstrndx >= GetShdrs().size()) {
+        TT_THROW("{}: string table is missing or malformed", path_);
+    }
+    const auto& shstr = GetShdr(hdr.e_shstrndx);
+    if (shstr.sh_type == SHT_NOBITS || shstr.sh_offset > GetContents().size() || shstr.sh_size == 0 ||
+        shstr.sh_size > GetContents().size() - shstr.sh_offset ||
+        *ByteOffset<const char>(GetContents().data(), shstr.sh_offset + shstr.sh_size - 1) != '\0') {
         TT_THROW("{}: string table is missing or malformed", path_);
     }
 
@@ -510,8 +610,11 @@ void ElfFile::Impl::Elf<Is64>::LoadImage() {
             phdr.p_memsz,
             phdr.p_offset);
 
-        // Require loadable segments to be nicely aligned
+        // Require loadable segments to be nicely aligned and within image bounds
         if (((phdr.p_offset | phdr.p_vaddr | phdr.p_paddr) & (sizeof(word_t) - 1)) ||
+            phdr.p_filesz > phdr.p_memsz ||
+            phdr.p_offset > GetContents().size() ||
+            phdr.p_filesz > GetContents().size() - phdr.p_offset ||
             // Only support loading into the first 4GB
             (Is64 && ((phdr.p_vaddr | phdr.p_paddr) + phdr.p_memsz) > UINT32_MAX)) {
             TT_THROW(
@@ -546,6 +649,11 @@ void ElfFile::Impl::Elf<Is64>::LoadImage() {
     // Check sections
     const Shdr* segment_info = nullptr;
     for (auto const& section : GetShdrs()) {
+        if (section.sh_type != SHT_NOBITS &&
+            (section.sh_offset > GetContents().size() ||
+             section.sh_size > GetContents().size() - section.sh_offset)) {
+            TT_THROW("{}: section payload exceeds ELF image bounds", path_);
+        }
         // We care about alignment of allocatable sections,
         // relocations and symbols.
         if ((section.sh_flags & SHF_ALLOC || section.sh_type == SHT_RELA || section.sh_type == SHT_SYMTAB) &&
@@ -558,8 +666,9 @@ void ElfFile::Impl::Elf<Is64>::LoadImage() {
                 section.sh_size,
                 section.sh_offset);
         }
-        // If it's allocatable, make sure it's in a segment.
-        if (section.sh_flags & SHF_ALLOC && !FindSegment(section)) {
+        // Empty linker-created allocation sections do not require a load
+        // payload (LLD omits zero-sized PT_LOAD segments).
+        if (section.sh_flags & SHF_ALLOC && section.sh_size != 0 && !FindSegment(section)) {
             std::string_view sec_name = GetName(section);
             if (sec_name.starts_with(".device_print")) {
                 // Special case: .device_print sections are used for
@@ -591,8 +700,30 @@ void ElfFile::Impl::Elf<Is64>::LoadImage() {
     }
     if (segment_info) {
         auto bytes = GetContents(*segment_info);
+        if (segment_info->sh_offset % alignof(uint32_t) || bytes.size() % (3 * sizeof(uint32_t))) {
+            TT_THROW("{}: malformed segment metadata", path_);
+        }
         std::span info{reinterpret_cast<const uint32_t*>(bytes.data()), bytes.size() / sizeof(uint32_t)};
-        TrimSegments(info);
+        // Linker scripts describe region capacity even when a zero-sized
+        // allocation produces no PT_LOAD. Admit only an actual empty ALLOC
+        // section with no requested trim; an unknown metadata address remains
+        // an error.
+        std::vector<uint32_t> allocated_info;
+        for (size_t index = 0; index < info.size(); index += 3) {
+            const auto address = info[index];
+            const bool has_segment = std::any_of(
+                GetSegments().begin(), GetSegments().end(),
+                [&](const auto& segment) { return segment.address == address; });
+            const auto sections = GetShdrs();
+            const bool empty_allocation = !has_segment && info[index + 1] == address &&
+                std::any_of(sections.begin(), sections.end(), [&](const auto& section) {
+                    return (section.sh_flags & SHF_ALLOC) && section.sh_size == 0 && section.sh_addr == address;
+                });
+            if (!empty_allocation) {
+                allocated_info.insert(allocated_info.end(), info.begin() + index, info.begin() + index + 3);
+            }
+        }
+        TrimSegments(allocated_info);
     }
 }
 
@@ -788,11 +919,8 @@ void ElfFile::Impl::Elf<Is64>::XIPify() {
     static char const* const r_names[][2] = {
         {"R_RISCV_HI20", "R_RISCV_LO12"}, {"R_RISCV_PCREL_HI20", "R_RISCV_PCREL_LO12"}};
 
-    auto check_relaxed = [&](const Rela& reloc) {
-        // If RELOC is the final reloc, this will
-        // be out of bounds (and probably fail),
-        // but we kind of want that anyway
-        if (GetRelocType((&reloc)[1]) != R_RISCV_RELAX) {
+    auto check_relaxed = [&](const Rela& reloc, std::span<const Rela> relocs) {
+        if (&reloc + 1 == relocs.data() + relocs.size() || GetRelocType((&reloc)[1]) != R_RISCV_RELAX) {
             log_debug(tt::LogLLRuntime, "{}: Relocation at {:#x} is not relaxed", path_, reloc.r_offset);
         }
     };
@@ -1017,7 +1145,7 @@ void ElfFile::Impl::Elf<Is64>::XIPify() {
                 }
 
                 // translate hi
-                check_relaxed(*hi_reloc);
+                check_relaxed(*hi_reloc, relocs);
                 uint32_t insn = Read32(section, hi_reloc->r_offset);
                 log_debug(
                     tt::LogLLRuntime,
@@ -1044,7 +1172,7 @@ void ElfFile::Impl::Elf<Is64>::XIPify() {
                 for (auto* lo_reloc : slot.second.lo_relocs) {
                     unsigned type = GetRelocType(*lo_reloc);
                     bool is_form_i = type == (kind == PCREL ? R_RISCV_PCREL_LO12_I : R_RISCV_LO12_I);
-                    check_relaxed(*lo_reloc);
+                    check_relaxed(*lo_reloc, relocs);
                     uint32_t insn = Read32(section, lo_reloc->r_offset);
                     log_debug(
                         tt::LogLLRuntime,

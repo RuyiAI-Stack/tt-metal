@@ -10,8 +10,12 @@
 #include "tracy/Tracy.hpp"
 
 #include <tt-metalium/vocabulary/core_coord.hpp>
+#include <tt-metalium/workload/legacy/host_api.hpp>
 
 namespace tt::tt_metal::detail {
+
+KernelHandle CreateSdkEthernetKernel(
+    Program& program, const std::string& resource, const CoreRangeSet& cores, const EthernetConfig& config);
 
 inline CoreRangeSet GetCoreRangeSet(const std::variant<CoreCoord, CoreRange, CoreRangeSet>& specified_core_spec) {
     ZoneScoped;

@@ -5,7 +5,9 @@
 #pragma once
 
 #include <tt_stl/indestructible.hpp>
+#include <array>
 #include <atomic>
+#include <cstddef>
 #include <mutex>
 #include <optional>
 #include <string>
@@ -162,6 +164,8 @@ public:
 
     BuildEnvManager& build_env_manager() { return *build_env_manager_; }
     experimental::blaze::NamedArgNamespaceCache& named_arg_namespace_cache() { return *named_arg_namespace_cache_; }
+
+    std::array<std::vector<std::byte>, 5> get_loaded_tensix_firmware(ChipId device_id) const;
 
     void initialize_device_manager(
         const std::vector<ChipId>& device_ids,

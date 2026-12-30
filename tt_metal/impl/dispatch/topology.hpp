@@ -71,6 +71,7 @@ public:
     void populate_cq_static_args(Device* device);
     void create_cq_program(Device* device);
     void compile_cq_programs();
+    void initialize_cq_runtime_args();
     std::unique_ptr<Program> get_compiled_cq_program(Device* device);
     void configure_dispatch_cores(Device* device);
 

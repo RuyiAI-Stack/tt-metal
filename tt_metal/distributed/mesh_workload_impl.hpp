@@ -182,6 +182,7 @@ private:
         // Offsets and binary sizes are computed for this MeshDevice and are not recomputed for another.
         int mesh_device_id = 0;
         bool runs_on_noc_multicast_only_cores = false;
+        bool has_pre_go_zero_writes = false;
     };
     FinalizedMetadata& get_finalized_metadata();
     uint32_t get_max_program_kernels_sizeB() { return get_finalized_metadata().max_program_kernels_sizeB; }
@@ -325,6 +326,7 @@ public:
     // Compiles and finalizes the workload; in fast dispatch, also throws if its kernel-config block does not fit the
     // KERNEL_CONFIG window.
     void compile(MeshDevice* mesh_device);
+    void ensure_program_binaries_committed(MeshCommandQueue& mesh_cq);
     // Whether the finalized workload's kernel-config block, kernel binaries included, fits the KERNEL_CONFIG window.
     bool fits_kernel_config_window() const { return fits_kernel_config_window_; }
     // Throws with the size breakdown of the kernel-config block, for a finalized workload whose block does not fit the
@@ -337,6 +339,7 @@ public:
     // Refuses a workload that is not on exactly one sub-device, saying what puts it on each.
     void check_single_sub_device(MeshDevice* mesh_device);
     bool runs_on_noc_multicast_only_cores();
+    bool has_pre_go_zero_writes();
     uint32_t max_program_kernels_size() const {
         return finalized_metadata_.has_value() ? finalized_metadata_->max_program_kernels_sizeB : 0;
     }

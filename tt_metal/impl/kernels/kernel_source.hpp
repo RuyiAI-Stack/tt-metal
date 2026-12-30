@@ -12,6 +12,10 @@
 #include <impl/context/context_types.hpp>
 #include <tt_stl/unreachable.hpp>
 
+namespace tt::llrt {
+class RunTimeOptions;
+}
+
 namespace tt::tt_metal {
 
 struct KernelSource {
@@ -19,11 +23,17 @@ struct KernelSource {
 
     std::string source_;
     SourceType source_type_;
-    // if source_type_ is FILE_PATH, file pointed by path_ exists at time of construction
+    // Physical source location used by the compiler when it needs the file.
     std::filesystem::path path_;
 
     // Resolve path using rtoptions from context_id and construct a FILE_PATH KernelSource.
     static KernelSource from_path(ContextId context_id, const std::filesystem::path& path);
+    static KernelSource from_path(const llrt::RunTimeOptions& rtoptions, const std::filesystem::path& path);
+
+    // SDK-owned resources have a stable package-relative include directory across deployments.
+    // Precompiled consumers need only the logical identity; JIT opens path_ when reading the source.
+    static KernelSource from_sdk_resource(const llrt::RunTimeOptions& rtoptions, const std::filesystem::path& path);
+    std::filesystem::path include_directory_identity() const;
 
     // Construct a SOURCE_CODE KernelSource from inline source.
     static KernelSource from_source(const std::string& source_code);
@@ -64,6 +74,7 @@ struct KernelSource {
     }
 
 private:
+    bool sdk_resource_ = false;
     KernelSource(std::string source, SourceType source_type, std::filesystem::path path);
 };
 

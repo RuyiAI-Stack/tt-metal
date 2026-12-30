@@ -58,6 +58,9 @@ OUTPUT_ARCH(riscv)
 #if defined(TYPE_FIRMWARE)
 #define TEXT_SIZE MEM_IERISC_FIRMWARE_SIZE
 #else
+/* The idle firmware calls kernel_config_base + kernel_text_offset.
+   The kernel uses a separate config-buffer allocation on both TT-1xx targets. */
+#define SEPARATE_KERNEL_TEXT_REGION
 #define TEXT_SIZE MEM_IERISC_KERNEL_SIZE
 #endif
 
@@ -69,6 +72,7 @@ OUTPUT_ARCH(riscv)
 #if defined(TYPE_FIRMWARE)
 #define TEXT_SIZE MEM_SUBORDINATE_IERISC_FIRMWARE_SIZE
 #else
+#define SEPARATE_KERNEL_TEXT_REGION
 #define TEXT_SIZE MEM_IERISC_KERNEL_SIZE
 #endif
 
@@ -304,7 +308,7 @@ SECTIONS
   {
     LONG(ADDR(.text)) LONG(ADDR(.text))
     LONG(TEXT_SIZE
-#if defined(TYPE_KERNEL) && !(defined(COMPILE_FOR_NCRISC) && defined(ARCH_WORMHOLE)) \
+#if defined(TYPE_KERNEL) && !defined(SEPARATE_KERNEL_TEXT_REGION) && !(defined(COMPILE_FOR_NCRISC) && defined(ARCH_WORMHOLE)) \
     && !defined(COMPILE_FOR_AERISC) && !defined(COMPILE_FOR_SUBORDINATE_AERISC) \
     && !defined(COMPILE_FOR_MAIN_AERISC)
          - (__fw_export_text_end - TEXT_START)

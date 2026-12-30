@@ -797,7 +797,9 @@ void DispatchTopology::create_cq_program(Device* device) {
 
 void DispatchTopology::compile_cq_programs() {
     command_queue_compile_group_->compile_all(/*force_slow_dispatch=*/true);
+}
 
+void DispatchTopology::initialize_cq_runtime_args() {
     command_queue_compile_group_->finalize_offsets();
 
     // Write runtime args to device

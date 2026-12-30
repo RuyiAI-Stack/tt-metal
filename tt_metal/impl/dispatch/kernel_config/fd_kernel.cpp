@@ -5,10 +5,19 @@
 #include "fd_kernel.hpp"
 
 #include "tt_metal/fabric/control_plane.hpp"
+#include <tt-metalium/experimental/offline_kernel_compile.hpp>
+#include <tt-metalium/experimental/prebuilt_elf_kernel.hpp>
 #include <tt-metalium/workload/legacy/host_api.hpp>
+#include <cstddef>
+#include <filesystem>
+#include <fstream>
+#include <optional>
 #include <utility>
 #include <variant>
+#include <fmt/format.h>
 #include "impl/buffers/semaphore.hpp"
+#include "impl/host_api/helpers.hpp"
+#include "impl/program/program_impl.hpp"
 
 #include "tt-metalium/mesh/legacy/device.hpp"
 #include "dispatch.hpp"
@@ -25,6 +34,47 @@
 #include <impl/debug/dprint_server.hpp>
 
 using namespace tt::tt_metal;
+
+namespace {
+
+std::vector<std::byte> read_elf_file(const std::filesystem::path& path) {
+    std::ifstream file(path, std::ios::binary | std::ios::ate);
+    TT_FATAL(file.is_open(), "Failed to open prebuilt CQ ELF '{}'", path.string());
+    const std::streamsize size = file.tellg();
+    TT_FATAL(size > 0, "Prebuilt CQ ELF '{}' is empty", path.string());
+    std::vector<std::byte> bytes(static_cast<size_t>(size));
+    file.seekg(0, std::ios::beg);
+    file.read(reinterpret_cast<char*>(bytes.data()), size);
+    TT_FATAL(file.good(), "Failed to read prebuilt CQ ELF '{}'", path.string());
+    return bytes;
+}
+
+}  // namespace
+
+std::optional<std::vector<std::byte>> FDKernel::read_prebuilt_cq_elf(
+    const std::filesystem::path& prebuilt_dir, const std::string& stem, std::string_view proc_name) {
+    std::vector<std::string> stems = {stem};
+    if (stem == "cq_dispatch_subordinate") { stems.push_back("cq_dispatch_s"); }
+    std::vector<std::string_view> procs = {proc_name};
+    if (proc_name == "idle_erisc") { procs.push_back("ierisc"); }
+    std::error_code ec;
+    for (const auto& s : stems) {
+        for (const auto& p : procs) {
+            for (const auto& cand : {
+                     prebuilt_dir / fmt::format("{}_{}.elf", s, p),
+                     prebuilt_dir / "cq" / fmt::format("{}_{}.elf", s, p),
+                     prebuilt_dir / s / fmt::format("{}.elf", p),
+                     prebuilt_dir / "cq" / s / fmt::format("{}.elf", p),
+                 }) {
+                if (std::filesystem::is_regular_file(cand, ec)) { return read_elf_file(cand); }
+            }
+        }
+        for (const auto& cand : {prebuilt_dir / fmt::format("{}.elf", s), prebuilt_dir / "cq" / fmt::format("{}.elf", s)}) {
+            if (std::filesystem::is_regular_file(cand, ec)) { return read_elf_file(cand); }
+        }
+    }
+    return std::nullopt;
+}
 
 tt::ChipId FDKernel::GetUpstreamDeviceId(const ContextDescriptor& descriptor, ChipId device_id) {
     ChipId mmio_device_id = descriptor.cluster().get_associated_mmio_device(device_id);
@@ -274,6 +324,7 @@ KernelHandle FDKernel::configure_kernel_variant(
         defines["GALAXY_CLUSTER"] = "1";
     }
 
+    const auto& prebuilt_dir = descriptor_.env_impl().get_descriptor().prebuilt_firmware_dir;
     if (GetCoreType() == CoreType::WORKER) {
         if (device_->arch() == tt::ARCH::QUASAR) {
             kernel_handle_ = experimental::quasar::CreateKernel(
@@ -313,16 +364,23 @@ KernelHandle FDKernel::configure_kernel_variant(
                 .defines = defines,
                 .opt_level = opt_level});
     } else {
-        kernel_handle_ = tt::tt_metal::CreateKernel(
+        kernel_handle_ = detail::CreateSdkEthernetKernel(
             *program_,
             path,
-            logical_core_,
+            CoreRangeSet(CoreRange(logical_core_, logical_core_)),
             tt::tt_metal::EthernetConfig{
                 .eth_mode = Eth::IDLE,
                 .noc = noc_selection_.non_dispatch_noc,
                 .compile_args = compile_args,
                 .defines = defines,
                 .opt_level = opt_level});
+    }
+
+    if (prebuilt_dir.has_value()) {
+        program_->impl().get_kernel(kernel_handle_)->set_precompiled_config(experimental::PrecompiledKernelConfig{
+            .precompiled_dir = (*prebuilt_dir / "kernels").string(),
+            .fallback_policy = experimental::PrecompiledKernelConfig::FallbackPolicy::Error,
+        });
     }
 
     return kernel_handle_;

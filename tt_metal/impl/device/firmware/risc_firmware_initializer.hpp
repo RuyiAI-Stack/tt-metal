@@ -4,7 +4,11 @@
 
 #pragma once
 
+#include <array>
+#include <cstddef>
+#include <filesystem>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <unordered_map>
 #include <unordered_set>
@@ -21,6 +25,7 @@ class ControlPlane;
 
 namespace tt::tt_metal {
 
+class BuildEnvManager;
 class dispatch_core_manager;
 namespace internal {
 class DeviceEventListener;
@@ -46,7 +51,15 @@ public:
     void run_async_build_phase(const std::set<tt::ChipId>& device_ids);
     void run_launch_phase(const std::set<tt::ChipId>& device_ids);
 
+    std::array<std::vector<std::byte>, 5> get_loaded_tensix_firmware(tt::ChipId device_id) const;
+
 private:
+    std::filesystem::path resolve_firmware_elf_path(
+        BuildEnvManager& build_env_manager,
+        tt::ChipId device_id,
+        uint32_t core_type_idx,
+        uint32_t processor_class,
+        uint32_t processor_id) const;
     void clear_l1_state(tt::ChipId device_id);
     void clear_dram_state(tt::ChipId device_id);
     void clear_launch_messages_on_eth_cores(tt::ChipId device_id);
@@ -129,6 +142,9 @@ private:
 
     // Reads device events while the firmware runs; started before launch, stopped first at teardown.
     std::unique_ptr<internal::DeviceEventListener> device_events_;
+
+    mutable std::mutex loaded_tensix_fw_mutex_;
+    std::unordered_map<tt::ChipId, std::array<std::vector<std::byte>, 5>> loaded_tensix_firmware_;
 
     bool initialized_ = false;
 };

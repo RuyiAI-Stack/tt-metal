@@ -81,6 +81,7 @@ void DispatchKernelInitializer::init(
         init_done.contains(InitializerKey::CommandQueue),
         "Host-side command queue firmware must be initialized before dispatch firmware");
     compile_dispatch_kernels();
+    dispatch_topology_->initialize_cq_runtime_args();
 }
 
 void DispatchKernelInitializer::configure() {
@@ -127,11 +128,18 @@ void DispatchKernelInitializer::teardown(std::unordered_set<InitializerKey>& ini
 
 bool DispatchKernelInitializer::is_initialized() const { return initialized_; }
 
-void DispatchKernelInitializer::compile_dispatch_kernels() {
-    if (!cluster_.runs_dispatch_firmware()) {
-        return;
-    }
+std::unique_ptr<Program> DispatchKernelInitializer::compile_offline(Device* device) {
+    TT_FATAL(
+        cluster_.get_target_device_type() == tt::TargetDevice::Mock,
+        "Offline dispatch compilation requires an explicit mock topology");
+    TT_FATAL(
+        devices_.size() == 1 && devices_.front() == device && device->is_mmio_capable(),
+        "Offline dispatch compilation requires one active MMIO unit");
+    compile_dispatch_kernels();
+    return dispatch_topology_->get_compiled_cq_program(device);
+}
 
+void DispatchKernelInitializer::compile_dispatch_kernels() {
     // Generate static args
     for (auto* dev : devices_) {
         if (cluster_.get_associated_mmio_device(dev->id()) != dev->id()) {

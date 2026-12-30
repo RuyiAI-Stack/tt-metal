@@ -22,6 +22,10 @@
 #include "hostdev/dev_msgs.h"
 #include "risc_common.h"
 
+#if defined(COMPILE_FOR_IDLE_ERISC) && !DISPATCH_TELEMETRY_DISABLED
+#include "tt_metal/impl/dispatch/kernels/cq_telemetry_dispatch_subordinate.hpp"
+#endif
+
 #ifdef FDS_SIGNALLING
 #include "overlay/fds_signalling.hpp"
 #endif
@@ -61,6 +65,17 @@ volatile tt_l1_ptr tt::tt_metal::dispatch_telemetry_types::DispatchTelemetryCont
 
 constexpr uint32_t worker_mcast_grid = WORKER_MCAST_GRID;
 constexpr uint32_t num_worker_cores_to_mcast = NUM_WORKER_CORES_TO_MCAST;
+
+#if defined(COMPILE_FOR_IDLE_ERISC) && !DISPATCH_TELEMETRY_DISABLED
+// An Idle ERISC has no compute helper. Its dispatch loop already observes the same worker completion streams.
+static cq_dispatch::SubordinateTelemetry<
+    first_stream_used,
+    max_num_worker_sems,
+    num_worker_cores_to_mcast,
+    dispatch_telemetry_base,
+    dispatch_telemetry_control_addr>
+    telemetry;
+#endif
 
 #if DEVICE_PRINT_DISPATCH_ENABLED
 constexpr uint32_t device_print_noc_locations_addr = DEVICE_PRINT_NOC_LOCATIONS_ADDR;
@@ -492,11 +507,19 @@ void wait_for_workers(uint32_t wait_count, uint32_t wait_stream) {
 #endif
     }
 
+#if defined(COMPILE_FOR_IDLE_ERISC) && !DISPATCH_TELEMETRY_DISABLED
+    // All prior workers on this stream completed before GO. Account for their last completion before
+    // replacing the launch timestamp for this stream.
+    telemetry.sample();
+#endif
     WAYPOINT("WCD");
 }
 
 template <bool flush_write = false>
 FORCE_INLINE void update_worker_completion_count_on_dispatch_d() {
+#if defined(COMPILE_FOR_IDLE_ERISC) && !DISPATCH_TELEMETRY_DISABLED
+    telemetry.sample();
+#endif
     if constexpr (distributed_dispatcher) {
         bool write = false;
         for (uint32_t i = 0; i < num_worker_sems; i++) {
@@ -874,6 +897,9 @@ void kernel_main() {
         device_print_cycles_for_full);
     // notify_kernel_start() is invoked from process_go_signal_mcast_cmd, after the
     // go signal is sent — the stall-detection window is per-program, not per-dispatch_s.
+#endif
+#if defined(COMPILE_FOR_IDLE_ERISC) && !DISPATCH_TELEMETRY_DISABLED
+    telemetry.initialize();
 #endif
     while (!done) {
         DeviceZoneScopedN("CQ-DISPATCH-SUBORDINATE");

@@ -17,21 +17,29 @@
 #include <tt-umd/pcie/pci_device.hpp>
 #include <tt-umd/soc_arch_descriptor.hpp>
 #include <tt-umd/tt_device/tt_device_factory.hpp>
+#if defined(TT_UMD_BUILD_SIMULATION)
 #include <tt-umd/simulation/tt_sim_communicator.hpp>
 #include <tt-umd/simulation/simulator_paths.hpp>
+#endif
 
 namespace tt::tt_metal {
 
 // The simulator's soc_descriptor.yaml when it ships one, else empty: a wh/bh ttsim image needs none.
 inline std::string find_simulator_soc_descriptor_path(const std::filesystem::path& simulator_path) {
+#if defined(TT_UMD_BUILD_SIMULATION)
     std::string soc_desc = umd::get_simulator_soc_descriptor_path(simulator_path);
     return std::filesystem::exists(soc_desc) ? soc_desc : "";
+#else
+    (void)simulator_path;
+    return "";
+#endif
 }
 
 // Declared by the simulator's soc_descriptor.yaml when it ships one, else read from the PCI device id its
 // ttsim image reports. The first probe of an image must come before any simulator is brought up; UMD caches
 // the answer per image, so later calls are safe once a simulator is running.
 inline tt::ARCH get_simulator_architecture(const std::filesystem::path& simulator_path) {
+#if defined(TT_UMD_BUILD_SIMULATION)
     const std::string soc_desc = find_simulator_soc_descriptor_path(simulator_path);
     if (!soc_desc.empty()) {
         return umd::SocArchDescriptor::get_arch_from_path(soc_desc);
@@ -50,6 +58,11 @@ inline tt::ARCH get_simulator_architecture(const std::filesystem::path& simulato
         tt::arch_to_str(arch),
         expected_soc_desc);
     return arch;
+#else
+    TT_THROW(
+        "Simulator '{}' requires UMD built with TT_UMD_BUILD_SIMULATION=ON",
+        simulator_path.string());
+#endif
 }
 
 inline tt::ARCH get_physical_architecture() {

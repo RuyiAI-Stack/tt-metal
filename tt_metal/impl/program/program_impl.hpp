@@ -291,6 +291,7 @@ public:
     /// Each kernel hash is built at most once per process (see experimental::ClearKernelCache). Across processes,
     /// objects on disk are reused unless the content hash of a source or header dependency changed (or
     /// TT_METAL_FORCE_JIT_COMPILE is set). A program is compiled once per build key; later calls return early.
+    void prepare_native(IDevice* device);
     void compile(IDevice* device, bool force_slow_dispatch = false);
     void compile_and_allocate(IDevice* device, bool force_slow_dispatch);
     void invalidate_circular_buffer_allocation();
@@ -860,6 +861,9 @@ public:
     bool program_run_args_initialized() const { return program_run_args_initialized_; }
     void mark_program_run_args_initialized() { program_run_args_initialized_ = true; }
 
+    void set_pre_go_zero_spec(PreGoZeroSpec spec);
+    const PreGoZeroSpec& pre_go_zero_spec() const { return pre_go_zero_spec_; }
+
     // Metal 2.0 per-device run args (MeshWorkload::update_program_run_args_for_device). A program-level set of the run
     // args drops every per-device value, and an update drops those of the args it lists. The MeshWorkload holds the
     // per-device values, so the program only records the drops; the workload applies them before its next per-device
@@ -1087,6 +1091,7 @@ private:
     // The rta_updates from one cached command sequence may reference data in another cached command sequence.
     std::unordered_map<uint64_t, ProgramCommandSequence> cached_program_command_sequences_;
     std::unordered_map<uint64_t, ProgramCommandSequence> trace_cached_program_command_sequences_;
+    PreGoZeroSpec pre_go_zero_spec_;
 
     void finalize_single_dfb_config(
         std::shared_ptr<tt::tt_metal::experimental::dfb::detail::DataflowBufferImpl>& dfb,

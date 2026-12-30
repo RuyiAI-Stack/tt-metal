@@ -217,6 +217,7 @@ private:
         quasar_dispatch_cores_cache_;
 
     struct CoreDescriptorCacheKey {
+        ChipId device_id;
         std::string product_name;
         DispatchCoreConfig dispatch_core_config;
         tt_fabric::FabricTensixConfig fabric_tensix_config;

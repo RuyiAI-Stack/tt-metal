@@ -313,14 +313,18 @@ void JitBuildEnv::init(
     uint64_t build_key,
     const JitDeviceConfig& config,
     const tt::llrt::RunTimeOptions& rtoptions,
-    const std::map<std::string, std::string>& device_kernel_defines) {
+    const std::map<std::string, std::string>& device_kernel_defines,
+    bool allow_missing_toolchain, std::string producer_compiler_identity) {
     this->rtoptions_ = &rtoptions;
+    this->no_jit_ = allow_missing_toolchain;
     // Paths
     this->root_ = rtoptions.get_root_dir();
     this->out_root_ = get_cache_root(rtoptions);
 
     this->arch_ = config.arch;
     this->max_dfbs_ = config.max_dfbs;
+    TT_FATAL(config.hal != nullptr, "JIT build environment requires an explicit HAL");
+    this->l1_alignment_ = config.hal->get_alignment(HalMemType::L1);
 
     // Tools
     const static bool use_ccache = std::getenv("TT_METAL_CCACHE_KERNEL_SUPPORT") != nullptr;
@@ -348,7 +352,11 @@ void JitBuildEnv::init(
         }
     }
     if (!sfpi_found) {
-        TT_THROW("sfpi not found at {} or {}", sfpi_roots[0], sfpi_roots[1]);
+        if (!allow_missing_toolchain) {
+            TT_THROW("sfpi not found at {} or {}", sfpi_roots[0], sfpi_roots[1]);
+        }
+        this->gpp_.clear();
+        this->gpp_include_dir_.clear();
     }
 
     // Flags
@@ -654,7 +662,14 @@ void JitBuildEnv::init(
         // so that we may compare them between different compilers
         // without undue difficulty.
     } else {
-        hasher.update(tt::jit_build::utils::compiler_version(gpp_));
+        if (!producer_compiler_identity.empty()) {
+            compiler_identity_ = std::move(producer_compiler_identity);
+        } else if (this->no_jit_ || this->gpp_.empty()) {
+            compiler_identity_ = "prebuilt-no-jit";
+        } else {
+            compiler_identity_ = tt::jit_build::utils::compiler_version(gpp_);
+        }
+        hasher.update(compiler_identity_);
     }
 
     build_key_ = hasher.digest();
@@ -1187,6 +1202,10 @@ void JitBuildState::extract_zone_src_locations(const std::string& out_dir) const
 }
 
 void JitBuildState::build(const JitBuildSettings* settings, std::span<const JitBuildState* const> link_targets) const {
+    if (this->env_.no_jit_ || this->env_.gpp_.empty()) {
+        TT_THROW(
+            "JIT compilation is disabled when prebuilt_firmware_dir is configured (target: {})", this->target_name_);
+    }
     TTZoneScopedD(JIT);
     // Widens the process-wide JIT build window to cover this call, on every exit path -- including
     // the warmed-ELF early return below, which is build activity even though it compiles nothing.
@@ -1373,9 +1392,11 @@ tt::jit_build::TargetRecipe JitBuildState::export_target_recipe(const JitBuildSe
 
     // Build defines: start with build-state base, then enrich with kernel-specific defines.
     std::vector<std::string> defines = tt::jit_build::utils::tokenize_flags(defines_);
-    if (settings && process_defines_at_compile_) {
-        settings->process_defines([&defines](const std::string& define, const std::string& value) {
-            defines.push_back(fmt::format("-D{}={}", define, value));
+    if (settings) {
+        settings->process_defines([&defines, this](const std::string& define, const std::string& value) {
+            if (process_defines_at_compile_ || define == "DEBUG_PRINT_ENABLED") {
+                defines.push_back(fmt::format("-D{}={}", define, value));
+            }
         });
     }
     if (settings) {

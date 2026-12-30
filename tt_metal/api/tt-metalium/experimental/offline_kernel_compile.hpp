@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <optional>
+#include <map>
 #include <stdexcept>
 #include <string>
 #include <variant>
@@ -23,6 +24,28 @@ class Program;
 
 namespace tt::tt_metal::experimental {
 
+struct OfflineDispatchKernel {
+    std::string name;
+    std::filesystem::path binary;
+    std::map<std::string, std::string> defines;
+    std::vector<uint32_t> compile_args;
+    CoreCoord translated_core;
+};
+
+struct OfflineDispatchProgram {
+    std::string architecture;
+    uint64_t sdk_build_key;
+    std::string compiler_identity;
+    uint32_t harvesting_mask;
+    CoreCoord worker_grid;
+    std::vector<OfflineDispatchKernel> kernels;
+    std::vector<std::filesystem::path> boot_firmware;
+};
+
+/// Build and export the actual single-CQ IdleErisc dispatch program for the supplied UMD topology.
+OfflineDispatchProgram CompileIdleEriscDispatchOffline(
+    const std::filesystem::path& cluster_descriptor, int chip_id, uint32_t host_cq_size, const std::filesystem::path& kernel_root);
+
 /**
  * Parameters for offline compilation of a single kernel.
  *
@@ -33,6 +56,11 @@ namespace tt::tt_metal::experimental {
  *       API (work in progress).
  */
 struct OfflineKernelCompileParams {
+    struct ExplicitEnvironment {
+        std::filesystem::path root_dir;
+        std::filesystem::path cache_dir;
+    };
+
     /**
      * Compile-time configuration for one circular buffer index.
      *
@@ -48,8 +76,15 @@ struct OfflineKernelCompileParams {
     /// Compile for every product/device configuration supported by this API.
     struct AllSupportedProducts {};
 
+    struct ExplicitProduct {
+        ARCH arch = ARCH::Invalid;
+        std::string core_descriptor;
+        std::string soc_descriptor;
+        std::optional<size_t> num_dram_banks;
+    };
+
     /// Offline compile target-selection mode.
-    using Mode = std::variant<AllSupportedProducts>;
+    using Mode = std::variant<AllSupportedProducts, ExplicitProduct>;
 
     /// Target-selection mode. Default: all supported products.
     Mode mode = AllSupportedProducts{};
@@ -58,6 +93,7 @@ struct OfflineKernelCompileParams {
     std::filesystem::path output_dir;
     /// Per-CB compile configuration used to populate compile metadata.
     std::vector<CBCompileConfig> cb_compile_configs;
+    std::optional<ExplicitEnvironment> environment;
 };
 
 /**
@@ -97,6 +133,13 @@ public:
         size_t compile_hash,
         std::string precompiled_dir,
         PrecompiledKernelConfig::FallbackPolicy fallback_policy);
+
+    PrecompiledKernelNotFoundError(
+        std::string kernel_name,
+        size_t compile_hash,
+        std::string precompiled_dir,
+        PrecompiledKernelConfig::FallbackPolicy fallback_policy,
+        std::string variant_description);
 
     const std::string& kernel_name() const noexcept { return kernel_name_; }
     size_t compile_hash() const noexcept { return compile_hash_; }

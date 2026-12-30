@@ -41,6 +41,9 @@ public:
 
     uint32_t size_bytes() const;
 
+    // Largest contiguous run of complete prefetch frames that fits one fetch queue entry.
+    uint32_t fetch_size_bytes(uint32_t offset, uint32_t limit) const;
+
     void* data() const;
 
     uint32_t write_offset_bytes() const;
@@ -264,6 +267,16 @@ public:
 private:
     static bool zero_init_enable;
 
+    template <typename Header>
+    Header* reserve_prefetch_header(uint32_t size_bytes) {
+        if constexpr (!hugepage_write) {
+            if (cmd_write_offsetB != 0) {
+                prefetch_frame_offsets.push_back(cmd_write_offsetB);
+            }
+        }
+        return reserve_space<Header*>(size_bytes);
+    }
+
     void add_prefetch_relay_inline(
         bool flush, uint32_t lengthB, DispatcherSelect dispatcher_type = DispatcherSelect::DISPATCH_MASTER);
 
@@ -315,6 +328,7 @@ private:
     uint32_t l1_alignment = 0;
 
     vector_aligned<uint32_t> cmd_region_vector;
+    std::vector<uint32_t> prefetch_frame_offsets;
 };
 
 template <bool hugepage_write>

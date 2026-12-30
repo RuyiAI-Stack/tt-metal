@@ -6,6 +6,11 @@
 
 #include <tt-metalium/workload/legacy/circular_buffer_constants.h>
 #include <tt-metalium/workload/program.hpp>
+#include <tt-metalium/discovery/metal_env.hpp>
+#include <tt-metalium/mesh/mesh_device.hpp>
+#include <tt-metalium/mesh/mesh_device_view.hpp>
+#include "impl/context/metal_context.hpp"
+#include "impl/device/device_manager.hpp"
 
 #include "impl/buffers/circular_buffer.hpp"
 #include "impl/kernels/kernel.hpp"
@@ -18,11 +23,15 @@
 #include "jit_build/jit_device_config.hpp"
 #include "llrt/hal.hpp"
 #include "llrt/rtoptions.hpp"
+#include "llrt/tt_elffile.hpp"
 
+#include <enchantum/enchantum.hpp>
 #include <hostdevcommon/kernel_structs.h>
+#include <tt_stl/cleanup.hpp>
 
 #include <cstddef>
 #include <cstdint>
+#include <elf.h>
 #include <filesystem>
 #include <map>
 #include <memory>
@@ -72,19 +81,44 @@ void validate_cb_compile_configs(const std::vector<CBCompileConfig>& cb_compile_
 }
 
 std::shared_ptr<Kernel> make_offline_kernel(
+    const Hal& hal,
+    const llrt::RunTimeOptions& rtoptions,
     const KernelSource& kernel_src,
     const CoreRangeSet& core_range_set,
     const std::variant<DataMovementConfig, ComputeConfig>& config) {
+    TT_FATAL(
+        !rtoptions.get_watcher_enabled() || rtoptions.watcher_assert_disabled(),
+        "Offline kernel compilation does not support watcher assertions");
     return std::visit(
         [&](const auto& cfg) -> std::shared_ptr<Kernel> {
             using T = std::decay_t<decltype(cfg)>;
             if constexpr (std::is_same_v<T, DataMovementConfig>) {
-                return std::make_shared<DataMovementKernel>(DEFAULT_CONTEXT_ID, kernel_src, core_range_set, cfg);
+                const uint32_t dm_count = hal.get_processor_types_count(
+                    HalProgrammableCoreType::TENSIX, enchantum::to_underlying(HalProcessorClassType::DM));
+                const uint32_t proc_id = static_cast<uint32_t>(enchantum::to_underlying(cfg.processor));
+                if (proc_id >= dm_count) {
+                    throw std::invalid_argument(
+                        "DataMovementConfig processor index out of range for target architecture");
+                }
+                return std::make_shared<DataMovementKernel>(hal, rtoptions, kernel_src, core_range_set, cfg);
             } else {
-                return std::make_shared<ComputeKernel>(DEFAULT_CONTEXT_ID, kernel_src, core_range_set, cfg);
+                return std::make_shared<ComputeKernel>(hal, rtoptions, kernel_src, core_range_set, cfg);
             }
         },
         config);
+}
+
+void validate_offline_firmware(const JitBuildState& build) {
+    const auto& path = build.get_weakened_firmware_name();
+    try {
+        if (!std::filesystem::is_regular_file(path) || std::filesystem::file_size(path) < sizeof(Elf64_Ehdr)) {
+            throw std::runtime_error("missing or truncated ELF");
+        }
+        ll_api::ElfFile image;
+        image.ReadImage(path);
+    } catch (const std::exception& error) {
+        throw std::runtime_error("offline firmware " + path + ": " + error.what());
+    }
 }
 
 void apply_cb_compile_configs(JitBuildOptions& build_options, const std::vector<CBCompileConfig>& cb_compile_configs) {
@@ -168,6 +202,87 @@ void copy_generated_elfs_to_output_dir(
 
 }  // namespace
 
+OfflineDispatchProgram CompileIdleEriscDispatchOffline(
+    const std::filesystem::path& cluster_descriptor, int chip_id, uint32_t host_cq_size, const std::filesystem::path& kernel_root) {
+    if (!std::filesystem::is_regular_file(cluster_descriptor) || kernel_root.empty()) {
+        throw std::invalid_argument("offline dispatch requires a UMD descriptor file and a kernel output directory");
+    }
+    TT_FATAL(host_cq_size > 0, "offline ETH compilation requires the target host CQ capacity");
+    MetalEnv env(MetalEnvDescriptor{.mock_cluster_desc_path = std::filesystem::absolute(cluster_descriptor).string(),
+                                    .offline_host_cq_size = host_cq_size});
+    distributed::OpenMeshDeviceOptions options;
+    options.num_command_queues = 1;
+    options.dispatch_core_config = DispatchCoreConfig{DispatchCoreType::ETH};
+    options.l1_small_size = 0;
+    auto mesh = distributed::MeshDevice::open_unit_mesh(env, chip_id, options);
+    auto close_mesh = ttsl::make_cleanup([&]() {
+        if (mesh && mesh->is_initialized()) {
+            mesh->close();
+        }
+    });
+    auto devices = mesh->get_view().get_devices(distributed::MeshCoordinateRange(mesh->shape()));
+    TT_FATAL(devices.size() == 1 && devices[0]->id() == chip_id, "expected the requested unit mesh");
+    auto* device = static_cast<::tt::tt_metal::Device*>(devices[0]);
+    auto& ctx = MetalContext::instance(device->get_context_id());
+    auto program = ctx.device_manager()->compile_offline_dispatch_program(device);
+    auto& builds = ctx.build_env_manager();
+    const auto& build = builds.get_device_build_env(device->build_id());
+    const auto& hal = ctx.hal();
+    auto idle = hal.get_programmable_core_type_index(HalProgrammableCoreType::IDLE_ETH);
+    OfflineDispatchProgram result{
+        .architecture = tt::arch_to_str(device->arch()),
+        .sdk_build_key = build.build_key(),
+        .compiler_identity = build.build_env.compiler_identity(),
+        .harvesting_mask = ctx.get_cluster().get_harvesting_mask(chip_id),
+        .worker_grid = device->compute_with_storage_grid_size(),
+        .kernels = {},
+    };
+    // Queue kernels reference the linked firmware's shared LDM and text exports.
+    // Export those exact HAL-selected firmware images alongside the kernels.
+    const auto& kernels = program->impl().get_kernels(idle);
+    TT_FATAL(!kernels.empty() && kernels.size() == program->impl().num_kernels(),
+             "command queue program must contain only IdleErisc kernels");
+    for (const auto& [handle, kernel] : kernels) {
+        TT_FATAL(kernel->expected_num_binaries() == 1 && kernel->logical_cores().size() == 1,
+                 "expected one executable per dispatch processor");
+    }
+    std::filesystem::create_directories(kernel_root);
+    const auto tensix = hal.get_programmable_core_type_index(HalProgrammableCoreType::TENSIX);
+    auto export_boot = [&](const std::filesystem::path& source, const std::string& name) {
+        std::filesystem::copy_file(
+            source, kernel_root.parent_path() / name, std::filesystem::copy_options::overwrite_existing);
+        result.boot_firmware.emplace_back(name);
+    };
+    for (uint32_t core_type : {idle, tensix}) {
+        for (uint32_t cls = 0; cls < hal.get_processor_classes_count(hal.get_programmable_core_type(core_type)); ++cls) {
+            for (uint32_t cpu = 0; cpu < hal.get_processor_class_num_fw_binaries(core_type, cls); ++cpu) {
+                const auto image = std::filesystem::path(builds.get_firmware_binary_path(device->build_id(), core_type, cls, cpu));
+                export_boot(image, image.filename().string());
+                if (core_type == tensix) {
+                    const auto role = image.stem().string();
+                    export_boot(image.parent_path() / (role + "_weakened.elf"), role + "_link.elf");
+                }
+            }
+        }
+    }
+    for (const auto& [handle, kernel] : kernels) {
+        auto binary_path = [&](const std::filesystem::path& root) {
+            return std::filesystem::path(builds.get_kernel_binary_path(
+                device->build_id(), idle, static_cast<uint32_t>(kernel->get_kernel_processor_class()),
+                kernel->get_kernel_processor_type(0), root.string(), kernel->get_full_kernel_name()));
+        };
+        const auto destination = binary_path(kernel_root);
+        std::filesystem::create_directories(destination.parent_path());
+        std::filesystem::copy_file(binary_path(build.build_env.get_out_kernel_root_path()), destination,
+                                   std::filesystem::copy_options::overwrite_existing);
+        result.kernels.push_back({
+            kernel->name(), destination.lexically_relative(kernel_root), kernel->defines(), kernel->compile_time_args(),
+            device->ethernet_core_from_logical_core(*kernel->logical_cores().begin()),
+        });
+    }
+    return result;
+}
+
 std::vector<OfflineKernelCompileParams::CBCompileConfig> CBCompileConfigsFromProgram(
     const Program& program, KernelHandle kernel) {
     const std::shared_ptr<Kernel> kernel_ptr = program.impl().get_kernel(kernel);
@@ -204,29 +319,57 @@ void CompileKernelOffline(
     std::visit([](const auto& cfg) { validate_kernel_config_defines(cfg.defines); }, config);
     validate_cb_compile_configs(params.cb_compile_configs);
     validate_output_dir(params.output_dir);
+    if (params.environment) {
+        if (params.environment->root_dir.empty() || !std::filesystem::is_directory(params.environment->root_dir)) {
+            throw std::invalid_argument("OfflineKernelCompileParams::environment.root_dir must be an existing directory");
+        }
+        if (params.environment->cache_dir.empty()) {
+            throw std::invalid_argument("OfflineKernelCompileParams::environment.cache_dir must be non-empty");
+        }
+        if (!std::filesystem::path(file_name).is_absolute()) {
+            throw std::invalid_argument("explicit offline source path must be absolute");
+        }
+        std::visit([](const auto& cfg) {
+            for (const auto& path : cfg.compiler_include_paths) {
+                if (!path.is_absolute()) {
+                    throw std::invalid_argument("explicit offline include paths must be absolute");
+                }
+            }
+        }, config);
+    }
 
-    // Mode is presently a single-alternative variant (AllSupportedProducts). std::visit + the
-    // static_assert below let future alternatives be added without silently bypassing this body.
     std::visit(
         [&](const auto& mode) {
             using ModeT = std::decay_t<decltype(mode)>;
-            static_assert(
-                std::is_same_v<ModeT, OfflineKernelCompileParams::AllSupportedProducts>,
-                "Unhandled OfflineKernelCompileParams::Mode alternative");
-
-            // Build one Kernel instance and reuse it across every enumerated JitDeviceConfig.
-            // The kernel's content (source, compile args, defines) is identical per config; the
-            // per-config state (build options, full name, hash) is stored on JitBuildOptions and
-            // refreshed on the kernel via set_full_name() each iteration.
-            const KernelSource kernel_src = KernelSource::from_path(DEFAULT_CONTEXT_ID, file_name);
+            llrt::RunTimeOptions rtoptions =
+                params.environment
+                    ? llrt::RunTimeOptions(llrt::RunTimeOptions::ExplicitBuildOptions{
+                          params.environment->root_dir.string(), params.environment->cache_dir.string()})
+                    : llrt::RunTimeOptions();
+            const KernelSource kernel_src = KernelSource::from_path(rtoptions, file_name);
             const CoreRangeSet placeholder_core_range_set(CoreRange{CoreCoord{0, 0}, CoreCoord{0, 0}});
-            const std::shared_ptr<Kernel> kernel = make_offline_kernel(kernel_src, placeholder_core_range_set, config);
 
-            llrt::RunTimeOptions rtoptions;
-            enumerate_offline_compile_device_configs(rtoptions, [&](const JitDeviceConfig& jit_device_config) {
+            auto compile_one = [&](const JitDeviceConfig& jit_device_config) {
+                const std::shared_ptr<Kernel> kernel =
+                    make_offline_kernel(*jit_device_config.hal, rtoptions, kernel_src, placeholder_core_range_set, config);
                 BuildEnvManager build_env_manager(*jit_device_config.hal);
                 build_env_manager.add_build_env(0, jit_device_config, rtoptions);
                 const DeviceBuildEnv& device_build_env = build_env_manager.get_device_build_env(0);
+
+                if (!device_build_env.firmware_precompiled) {
+                    jit_build_subset(device_build_env.firmware_build_states, nullptr);
+                }
+                const auto core_type =
+                    jit_device_config.hal->get_programmable_core_type_index(kernel->get_kernel_programmable_core_type());
+                const auto processor_class = static_cast<uint32_t>(kernel->get_kernel_processor_class());
+                if (kernel->get_kernel_processor_class() == HalProcessorClassType::COMPUTE) {
+                    for (const auto& build : build_env_manager.get_kernel_build_states(0, core_type, processor_class)) {
+                        validate_offline_firmware(build);
+                    }
+                } else {
+                    validate_offline_firmware(build_env_manager.get_kernel_build_state(
+                        0, core_type, processor_class, kernel->get_kernel_processor_type(0)));
+                }
 
                 JitBuildOptions build_options(device_build_env.build_env);
                 kernel->set_build_options(build_options);
@@ -243,7 +386,38 @@ void CompileKernelOffline(
 
                 copy_generated_elfs_to_output_dir(
                     kernel, build_env_manager, device_build_env, *jit_device_config.hal, params.output_dir);
-            });
+            };
+            if constexpr (std::is_same_v<ModeT, OfflineKernelCompileParams::AllSupportedProducts>) {
+                enumerate_offline_compile_device_configs(rtoptions, compile_one);
+            } else if constexpr (std::is_same_v<ModeT, OfflineKernelCompileParams::ExplicitProduct>) {
+                if (mode.arch == ARCH::Invalid || mode.core_descriptor.empty() || mode.soc_descriptor.empty()) {
+                    throw std::invalid_argument(
+                        "OfflineKernelCompileParams::ExplicitProduct requires arch and descriptor names");
+                }
+                const std::filesystem::path root = params.environment
+                                                       ? params.environment->root_dir
+                                                       : std::filesystem::path(rtoptions.get_root_dir());
+                bool matched = false;
+                enumerate_jit_device_configs(
+                    mode.arch,
+                    (root / "tt_metal" / "core_descriptors" / mode.core_descriptor).string(),
+                    (root / "tt_metal" / "soc_descriptors" / mode.soc_descriptor).string(),
+                    [&](const JitDeviceConfig& candidate) {
+                        if (mode.num_dram_banks && candidate.num_dram_banks != *mode.num_dram_banks) {
+                            return;
+                        }
+                        matched = true;
+                        compile_one(candidate);
+                    });
+                if (!matched) {
+                    throw std::invalid_argument(
+                        "OfflineKernelCompileParams::ExplicitProduct has no matching device configuration");
+                }
+            } else {
+                static_assert(
+                    std::is_same_v<ModeT, OfflineKernelCompileParams::AllSupportedProducts>,
+                    "Unhandled OfflineKernelCompileParams::Mode alternative");
+            }
         },
         params.mode);
 }
