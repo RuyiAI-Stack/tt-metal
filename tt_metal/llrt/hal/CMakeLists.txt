@@ -1,6 +1,6 @@
 set(DEV_MSGS_CODEGEN_PY ${CMAKE_CURRENT_SOURCE_DIR}/codegen/codegen.py)
 set(DEV_MSGS_CODEGEN_SH ${CMAKE_CURRENT_SOURCE_DIR}/codegen/codegen.sh)
-set(HAL_GENERATED_DIR ${CMAKE_CURRENT_SOURCE_DIR}/generated)
+set(HAL_GENERATED_DIR ${CMAKE_CURRENT_BINARY_DIR}/generated)
 
 # ── Per-file codegen commands ──────────────────────────────────────────────────
 # Split into separate add_custom_command calls so that a change to dev_msgs.h
@@ -59,6 +59,18 @@ add_custom_target(hal_generate_dev_msgs_header DEPENDS ${HAL_GENERATED_STRUCT_HE
 if(TARGET all_generated_files)
     add_dependencies(all_generated_files hal_generate_dev_msgs_header)
 endif()
+
+include(GNUInstallDirs)
+install(
+    FILES ${HAL_GENERATED_STRUCT_HEADERS}
+    DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/hal/generated
+    COMPONENT metalium-dev
+)
+install(
+    FILES ${HAL_GENERATED_STRUCT_HEADERS}
+    DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/llrt/hal/generated
+    COMPONENT metalium-dev
+)
 
 add_subdirectory(tt-1xx)
 add_subdirectory(tt-2xx)

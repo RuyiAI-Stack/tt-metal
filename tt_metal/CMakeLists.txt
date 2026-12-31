@@ -183,6 +183,9 @@ endif()
 # Allow internal files to access the public API "by default" and without the
 # scoping that external consumers must use.  Scoping may still be used if desired.
 include_directories(
+    ${PROJECT_BINARY_DIR}
+    ${CMAKE_CURRENT_BINARY_DIR}
+    ${CMAKE_CURRENT_BINARY_DIR}/llrt
     ${PROJECT_BINARY_DIR}/generated
     api
     ${CMAKE_CURRENT_BINARY_DIR}/api

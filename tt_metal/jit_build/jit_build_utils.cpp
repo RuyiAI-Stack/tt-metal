@@ -23,6 +23,9 @@
 #include <vector>
 
 #include <fcntl.h>
+#ifdef __linux__
+#include <sys/mman.h>
+#endif
 #include <spawn.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -93,10 +96,45 @@ std::string compiler_version(const std::string& gpp) {
     }
     argv.push_back(nullptr);
 
-    // A private, automatically removed file captures stdout without a pipe buffer limit.
+    // A private anonymous memory-backed file (or TMPDIR-scoped unlinked file on non-Linux)
+    // captures stdout without a pipe buffer limit and without touching /tmp.
     // Stderr remains separate so diagnostics cannot become the compiler identity.
     const auto close_file = [](FILE* file) { std::fclose(file); };
-    const std::unique_ptr<FILE, decltype(close_file)> output(std::tmpfile(), close_file);
+    FILE* raw_output = nullptr;
+#ifdef __linux__
+    const int mfd = ::memfd_create("tt_compiler_version", MFD_CLOEXEC);
+    if (mfd >= 0) {
+        raw_output = ::fdopen(mfd, "w+");
+        if (!raw_output) {
+            const int saved = errno;
+            ::close(mfd);
+            errno = saved;
+        }
+    }
+#else
+    const char* env_tmp = std::getenv("TMPDIR");
+    if (env_tmp == nullptr || *env_tmp == '\0') {
+        throw std::runtime_error("Cannot capture compiler version: TMPDIR must be set on non-Linux hosts");
+    }
+    std::string tmpl = std::string(env_tmp) + "/tt_compiler_version_XXXXXX";
+    const int tfd = ::mkstemp(tmpl.data());
+    if (tfd >= 0) {
+        if (::unlink(tmpl.c_str()) != 0) {
+            const int saved = errno;
+            ::close(tfd);
+            errno = saved;
+        } else {
+            (void)::fcntl(tfd, F_SETFD, FD_CLOEXEC);
+            raw_output = ::fdopen(tfd, "w+");
+            if (!raw_output) {
+                const int saved = errno;
+                ::close(tfd);
+                errno = saved;
+            }
+        }
+    }
+#endif
+    const std::unique_ptr<FILE, decltype(close_file)> output(raw_output, close_file);
     if (!output || fcntl(fileno(output.get()), F_SETFD, FD_CLOEXEC) == -1) {
         throw std::runtime_error(fmt::format("Cannot capture compiler version for {}: {}", gpp, std::strerror(errno)));
     }
